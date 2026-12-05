@@ -1,0 +1,120 @@
+{
+  "label": "after-final",
+  "exe": "epubrust-after.exe",
+  "book": "heavy-book.epub",
+  "stages": [
+    {
+      "stage": "flip#20",
+      "alive": true,
+      "hung_window": 0,
+      "ws_mb": 175.6
+    },
+    {
+      "stage": "flip#40",
+      "alive": true,
+      "hung_window": 0,
+      "ws_mb": 179.7
+    },
+    {
+      "stage": "flip#60",
+      "alive": true,
+      "hung_window": 0,
+      "ws_mb": 181.4
+    },
+    {
+      "stage": "flip#80",
+      "alive": true,
+      "hung_window": 0,
+      "ws_mb": 182.9
+    },
+    {
+      "stage": "after-80-flips",
+      "alive": true,
+      "hung_window": 0,
+      "ws_mb": 182.9
+    },
+    {
+      "stage": "after-10-resizes",
+      "alive": true,
+      "hung_window": 0,
+      "ws_mb": 204.3
+    },
+    {
+      "stage": "after-theme-cycle",
+      "alive": true,
+      "hung_window": 0,
+      "ws_mb": 204.3
+    },
+    {
+      "stage": "after-column-toggle",
+      "alive": true,
+      "hung_window": 0,
+      "ws_mb": 204.3
+    },
+    {
+      "stage": "after-font-resize",
+      "alive": true,
+      "hung_window": 0,
+      "ws_mb": 203.9
+    },
+    {
+      "stage": "after-toc-toggle",
+      "alive": true,
+      "hung_window": 0,
+      "ws_mb": 203.5
+    },
+    {
+      "stage": "after-search-open",
+      "alive": true,
+      "hung_window": 0,
+      "ws_mb": 203.5
+    },
+    {
+      "stage": "after-esc",
+      "alive": true,
+      "hung_window": 0,
+      "ws_mb": 203.3
+    },
+    {
+      "stage": "after-end",
+      "alive": true,
+      "hung_window": 0,
+      "ws_mb": 201.9
+    },
+    {
+      "stage": "after-home",
+      "alive": true,
+      "hung_window": 0,
+      "ws_mb": 201.9
+    },
+    {
+      "stage": "after-next-chapter-x10",
+      "alive": true,
+      "hung_window": 0,
+      "ws_mb": 201.9
+    }
+  ],
+  "alive": true,
+  "exit_code": null,
+  "hung_events": 0,
+  "ws_mb": [
+    175.6,
+    179.7,
+    181.4,
+    182.9,
+    182.9,
+    204.3,
+    204.3,
+    204.3,
+    203.9,
+    203.5,
+    203.5,
+    203.3,
+    201.9,
+    201.9,
+    201.9
+  ],
+  "notes": [],
+  "title": "EPUBRust — 群山与纸页（性能压测本）",
+  "screenshot": "C:\\Users\\Administrator\\AppData\\Roaming\\Tencent\\Marvis\\User\\oAN1i2cERMAtauteN6clMvdXuC2M\\workspace\\conv_7a048717ee79407a80817a0f157bbf47\\temp\\bench\\ui-stress-after-final.png"
+}

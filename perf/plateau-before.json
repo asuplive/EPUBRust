@@ -1,0 +1,81 @@
+{
+  "label": "before",
+  "exe": "epubrust-before.exe",
+  "book": "big-book.epub",
+  "samples": [
+    {
+      "stage": "opened",
+      "ws_mb": 174.3,
+      "hung": 0,
+      "alive": true
+    },
+    {
+      "stage": "flip#10",
+      "ws_mb": 189.5,
+      "hung": 0,
+      "alive": true
+    },
+    {
+      "stage": "flip#20",
+      "ws_mb": 204.3,
+      "hung": 0,
+      "alive": true
+    },
+    {
+      "stage": "flip#30",
+      "ws_mb": 205.9,
+      "hung": 0,
+      "alive": true
+    },
+    {
+      "stage": "flip#40",
+      "ws_mb": 219.4,
+      "hung": 0,
+      "alive": true
+    },
+    {
+      "stage": "flip#50",
+      "ws_mb": 232.5,
+      "hung": 0,
+      "alive": true
+    },
+    {
+      "stage": "flip#60",
+      "ws_mb": 234.0,
+      "hung": 0,
+      "alive": true
+    },
+    {
+      "stage": "flip#70",
+      "ws_mb": 235.1,
+      "hung": 0,
+      "alive": true
+    },
+    {
+      "stage": "flip#80",
+      "ws_mb": 236.2,
+      "hung": 0,
+      "alive": true
+    },
+    {
+      "stage": "flip#90",
+      "ws_mb": 237.0,
+      "hung": 0,
+      "alive": true
+    },
+    {
+      "stage": "flip#100",
+      "ws_mb": 237.1,
+      "hung": 0,
+      "alive": true
+    },
+    {
+      "stage": "settled",
+      "ws_mb": 237.0,
+      "hung": 0,
+      "alive": true
+    }
+  ],
+  "hung_events": 0,
+  "alive": true
+}

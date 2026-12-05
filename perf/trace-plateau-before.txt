@@ -1,0 +1,15 @@
+00:17:28 cfg moved -> C:\Users\Administrator\AppData\Roaming\Tencent\Marvis\User\oAN1i2cERMAtauteN6clMvdXuC2M\workspace\conv_7a048717ee79407a80817a0f157bbf47\temp\bench\cfg-bak-plateau-before-001728
+00:17:28 hwnd=5769092 after 511 ms
+00:17:30 opened           alive=True hung=0 ws=174.3MB
+00:17:31 flip#10          alive=True hung=0 ws=189.5MB
+00:17:32 flip#20          alive=True hung=0 ws=204.3MB
+00:17:33 flip#30          alive=True hung=0 ws=205.9MB
+00:17:34 flip#40          alive=True hung=0 ws=219.4MB
+00:17:35 flip#50          alive=True hung=0 ws=232.5MB
+00:17:36 flip#60          alive=True hung=0 ws=234.0MB
+00:17:37 flip#70          alive=True hung=0 ws=235.1MB
+00:17:38 flip#80          alive=True hung=0 ws=236.2MB
+00:17:39 flip#90          alive=True hung=0 ws=237.0MB
+00:17:40 flip#100         alive=True hung=0 ws=237.1MB
+00:17:41 settled          alive=True hung=0 ws=237.0MB
+00:17:41 alive=True hung_events=0

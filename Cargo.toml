@@ -1,0 +1,25 @@
+﻿[package]
+name = "epubrust"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "EPUBRust - a fast, keyboard-driven EPUB reader for Windows"
+license = "MIT"
+authors = ["EPUBRust contributors"]
+
+[dependencies]
+egui = "0.38"
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+rfd = { version = "0.15", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+encoding_rs = "0.8"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 4
+strip = true
+
