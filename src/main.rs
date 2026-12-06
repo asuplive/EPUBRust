@@ -12,8 +12,10 @@
 
 mod app;
 mod bg;
+mod clipboard;
 mod css;
 mod epub;
+mod fixed;
 mod fonts;
 mod html;
 mod pagination;
@@ -30,6 +32,22 @@ use app::ReaderApp;
 use eframe::egui;
 use settings::Settings;
 
+/// 窗口 / 任务栏图标（64x64，编译期嵌入）。
+///
+/// 与 exe 文件图标同源：`assets/icon_64.png` 和 `assets/icon.ico` 都由同一张原图生成
+/// （见 `assets/icon.ico` 与 README 的图标说明）。解码失败时返回 `None`，
+/// eframe 会退回默认图标，不影响启动。
+fn window_icon() -> Option<egui::IconData> {
+    let bytes = include_bytes!("../assets/icon_64.png");
+    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let (width, height) = img.dimensions();
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
+}
+
 fn main() {
     // 计时日志起点（仅 EPUBRUST_BENCH=1 时输出）
     app::bench_t0();
@@ -45,6 +63,24 @@ fn main() {
             }
         };
         std::process::exit(code);
+    }
+
+    if args.iter().any(|a| a == "--clip-test") {
+        // 自测：向系统剪贴板写入一张 64x64 渐变位图，用于验证图片复制通道
+        let (w, h) = (64u32, 64u32);
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                rgba.push((x * 4) as u8);
+                rgba.push((y * 4) as u8);
+                rgba.push(128);
+                rgba.push(255);
+            }
+        }
+        let text_ok = clipboard::set_text("epubrust-clip-test");
+        let img_ok = clipboard::set_image_rgba(w, h, &rgba);
+        println!("text_ok={} img_ok={} size={}x{}", text_ok, img_ok, w, h);
+        std::process::exit(if img_ok { 0 } else { 1 });
     }
 
     if let Some(i) = args.iter().position(|a| a == "--diag") {
@@ -71,13 +107,38 @@ fn main() {
         std::process::exit(code);
     }
 
+    if let Some(i) = args.iter().position(|a| a == "--fixed") {
+        let target = args.get(i + 1).map(|s| s.trim_matches('"').to_string());
+        let code = match target {
+            Some(t) => selftest::fixed(std::path::Path::new(&t)),
+            None => {
+                println!("用法: epubrust --fixed <file.epub>");
+                2
+            }
+        };
+        std::process::exit(code);
+    }
+
+    if let Some(i) = args.iter().position(|a| a == "--imgmap") {
+        let target = args.get(i + 1).map(|s| s.trim_matches('"').to_string());
+        let code = match target {
+            Some(t) => selftest::imgmap(std::path::Path::new(&t)),
+            None => {
+                println!("用法: epubrust --imgmap <file.epub>");
+                2
+            }
+        };
+        std::process::exit(code);
+    }
+
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "EPUBRust — Rust 编写的 Windows EPUB 阅读器\n\
+            "Epub Reader — Rust 编写的 Windows EPUB 阅读器\n\
              \n\
              用法:\n  \
              epubrust [file.epub]        打开指定 EPUB\n  \
              epubrust --selftest <file>  无界面自检\n  \
+             epubrust --fixed <file>     整页图文书的版式识别诊断\n  \
              epubrust --help             显示本帮助\n\
              \n\
              快捷键: 程序内按 F1 查看，或见 README.md"
@@ -105,19 +166,32 @@ fn main() {
     let win = settings.window.unwrap_or([1180.0, 820.0]);
     let size = [win[0].max(640.0), win[1].max(480.0)];
 
+    // 截图验收开关 `EPUBRUST_MAX=1`：以最大化窗口启动。整页图文书的版心
+    // 按窗口高度等比缩放，默认 1180x820 的窗口只有 600px 左右宽，肉眼和
+    // 截图脚本都难以判断文字与插图的相对位置是否还原正确。
+    let maximized = std::env::var("EPUBRUST_MAX").map(|v| v == "1").unwrap_or(false);
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Epub Reader")
+        .with_app_id("Epub Reader")
+        .with_inner_size(size)
+        .with_min_inner_size([620.0, 460.0])
+        // 显式打开窗口拖放：没有这一项时部分平台/窗口后端不会向应用投递拖放事件
+        .with_drag_and_drop(true);
+    // 窗口 / 任务栏图标：编译期嵌入 `assets/icon_64.png`（与 exe 图标同源）
+    if let Some(icon) = window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
+    if maximized {
+        viewport = viewport.with_maximized(true);
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("EPUBRust")
-            .with_app_id("EPUBRust")
-            .with_inner_size(size)
-            .with_min_inner_size([620.0, 460.0])
-            // 显式打开窗口拖放：没有这一项时部分平台/窗口后端不会向应用投递拖放事件
-            .with_drag_and_drop(true),
+        viewport,
         ..Default::default()
     };
 
     let result = eframe::run_native(
-        "EPUBRust",
+        "Epub Reader",
         options,
         Box::new(move |cc| {
             app::bench_log("egui context ready");
@@ -133,7 +207,7 @@ fn main() {
     );
 
     if let Err(e) = result {
-        eprintln!("EPUBRust 启动失败: {e}");
+        eprintln!("Epub Reader 启动失败: {e}");
         std::process::exit(1);
     }
 }

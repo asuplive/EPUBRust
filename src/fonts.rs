@@ -96,10 +96,13 @@ pub fn install_with_embedded(ctx: &Context, faces: &[EmbeddedFace]) -> FontRepor
 
     let body_candidates = [
         // 原书 `body { font-family: "Noto Serif CJK SC", "Source Han Serif SC",
-        // "Songti SC", serif }` 指定衬线宋体。实测把宋体提到首位后（A/B 验证）
-        // 字符墨高从 15px 掉到 14px、笔画更细，链接蓝的抗锯齿中间色反而更多，
-        // 与本机基准 EPUB Lite Reader 的观感差距更大，因此仍以微软雅黑为首选；
-        // 宋体保留为缺字兜底。
+        // "Songti SC", serif }` 指定衬线宋体。基准 EPUB Lite Reader 是 WebView2
+        // 应用，会直接命中系统里的 `NotoSerifSC-VF.ttf`（Noto Serif SC 可变字体），
+        // 所以它的字形天然比微软雅黑窄一档：实测基准字形宽 11~12px、字间空白中位
+        // 2px；而用雅黑时字形宽 13px、字间空白中位只有 1px，一半以上的字缝 <=1px，
+        // 看起来就是「字挤在一起、贴得很近」。因此按原书 font-family 顺序，
+        // 衬线 Noto Serif SC 优先，雅黑/宋体只作缺字兜底。
+        "C:\\Windows\\Fonts\\NotoSerifSC-VF.ttf",
         "C:\\Windows\\Fonts\\msyh.ttc",
         "C:\\Windows\\Fonts\\msyh.ttf",
         "C:\\Windows\\Fonts\\simhei.ttf",

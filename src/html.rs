@@ -158,6 +158,9 @@ pub struct Chapter {
     pub page_bg: Option<Color32>,
     /// `<body>` 的计算字号（px），版心与头图尺寸换算用
     pub base_px: f32,
+    /// 固定版式页面（DK / iBooks 图文书的「整页插图 + 绝对定位文字」）。
+    /// 非 `None` 时排版层整页还原，不再走流式分页。
+    pub fixed: Option<crate::fixed::FixedPage>,
 }
 
 /// 跨块装饰盒：作用于 `blocks[start..=end]` 的整体矩形。
@@ -378,6 +381,7 @@ pub fn parse_chapter(
         margin_right_px,
         page_bg,
         base_px: body_px,
+        fixed: None,
     }
 }
 

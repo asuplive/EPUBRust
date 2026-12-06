@@ -178,6 +178,32 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+/// 固定版式诊断日志：设置 `EPUBRUST_DEBUG_FIXED=1` 后，把版式识别与绘制
+/// 计数追加到 exe 同目录的 `fixed_debug.log`。
+///
+/// release 版以 `windows_subsystem = "windows"` 链接，没有控制台，
+/// `eprintln!` 的内容看不见，所以诊断只能落文件。
+pub fn fixed_log(msg: &str) {
+    let off = std::env::var("EPUBRUST_DEBUG_FIXED")
+        .map(|v| v != "1")
+        .unwrap_or(true);
+    if off {
+        return;
+    }
+    let path = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("fixed_debug.log")))
+        .unwrap_or_else(|| std::path::PathBuf::from("fixed_debug.log"));
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        use std::io::Write;
+        let _ = writeln!(f, "{}", msg);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

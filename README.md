@@ -13,13 +13,13 @@ AIGC:
 
 
 
-# EPUBRust
+# Epub Reader
 
 用 Rust 编写的 Windows 桌面 EPUB 阅读器。自绘分页渲染、快捷键优先、单栏 / 双栏同屏、5 套成套主题，追求"打开即读、翻页即走"的轻量体验。
 
-- 版本：0.1.0
+- 版本：0.2.0
 - 协议：MIT（见 [LICENSE](LICENSE)）
-- 参考项目：**EPUB Lite Reader**（Green Yoga Inc，MIT 协议，GitHub 公开）。本项目在交互形态（快捷键驱动的轻量阅读器、单栏/双栏、主题切换）上参考其设计，代码为独立实现的 Rust + egui 版本，未复用其源码。
+- 项目主页：<https://github.com/asuplive/EPUBRust>
 - 技术栈：Rust 2024 edition（MSRV 1.85）+ [eframe/egui 0.38](https://github.com/emilk/egui)（glow 后端）
 
 ---

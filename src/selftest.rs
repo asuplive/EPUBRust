@@ -806,6 +806,140 @@ pub fn run(path: &Path) -> i32 {
     r.line("");
     r.line("--- 7. 用户反馈缺陷回归 ---");
 
+    // 7.0 目录滚轮隔离：指针在目录窗口内时滚轮只滚目录，不带动正文翻页。
+    //     逐帧绘制记录 toc_rect，handle_wheel 用 wheel_in_toc 判定拦截。
+    let toc_rect = egui::Rect::from_min_max(
+        egui::Pos2::new(20.0, 52.0),
+        egui::Pos2::new(312.0, 572.0),
+    );
+    let inside = Some(egui::Pos2::new(160.0, 300.0));
+    let body = Some(egui::Pos2::new(900.0, 400.0));
+    let cases = [
+        ("目录窗口内 → 滚轮被目录吃掉", inside, Some(toc_rect), true),
+        ("正文区 → 滚轮正常翻页", body, Some(toc_rect), false),
+        ("指针不在窗口 → 不拦截", None, Some(toc_rect), false),
+        ("目录未打开 → 不拦截", body, None, false),
+    ];
+    let mut ok_all = true;
+    let mut detail = String::new();
+    for (name, p, t, want) in cases {
+        let got = crate::app::wheel_in_toc(p, t);
+        if got != want {
+            ok_all = false;
+            detail.push_str(&format!("{name} 期望 {want} 实得 {got}；"));
+        }
+    }
+    if detail.is_empty() {
+        detail = "4/4 组合均符合预期".to_string();
+    }
+    r.check("目录滚轮隔离：目录区滚动不带动正文翻页", ok_all, detail);
+
+    // 7.0a 浮动面板滚轮隔离：指针在「快捷键与说明」等窗口内时，滚动只滚窗口内部的
+    //      ScrollArea，书籍主界面不跟着翻页。判定同样抽成纯函数。
+    let help_rect = egui::Rect::from_min_max(
+        egui::Pos2::new(340.0, 90.0),
+        egui::Pos2::new(770.0, 610.0),
+    );
+    let style_rect = egui::Rect::from_min_max(
+        egui::Pos2::new(900.0, 120.0),
+        egui::Pos2::new(1280.0, 640.0),
+    );
+    let panels = [help_rect, style_rect];
+    let cases2 = [
+        (
+            "帮助窗口内 → 滚轮只滚窗口",
+            Some(egui::Pos2::new(500.0, 300.0)),
+            true,
+        ),
+        (
+            "样式窗口内 → 滚轮只滚窗口",
+            Some(egui::Pos2::new(1000.0, 400.0)),
+            true,
+        ),
+        (
+            "正文区 → 滚轮正常翻页",
+            Some(egui::Pos2::new(200.0, 400.0)),
+            false,
+        ),
+        ("无指针 → 不拦截", None, false),
+    ];
+    let mut ok_all2 = true;
+    let mut detail2 = String::new();
+    for (name, p, want) in cases2 {
+        let got = crate::app::wheel_in_panels(p, &panels);
+        if got != want {
+            ok_all2 = false;
+            detail2.push_str(&format!("{name} 期望 {want} 实得 {got}；"));
+        }
+    }
+    if detail2.is_empty() {
+        detail2 = format!(
+            "4/4 组合均符合预期（覆盖 {} 个浮动窗口）",
+            panels.len()
+        );
+    }
+    r.check(
+        "快捷键与说明窗口内滚动不带动书籍主界面",
+        ok_all2,
+        detail2,
+    );
+
+    // 7.0b 左上角菜单栏：鼠标靠近顶部才显示，离开即隐藏。
+    //      热区 = TOP_BAR_H(34) + TOOLBAR_REVEAL_PAD(52) = 86px 高的横带。
+    let bar = egui::Rect::from_min_max(
+        egui::Pos2::new(8.0, 5.0),
+        egui::Pos2::new(420.0, 36.0),
+    );
+    let cases3 = [
+        ("指针在顶部热区 → 显示", Some(egui::Pos2::new(900.0, 40.0)), Some(bar), true),
+        ("指针停在菜单栏上 → 显示（不闪）", Some(egui::Pos2::new(100.0, 20.0)), Some(bar), true),
+        ("指针在正文区 → 隐藏", Some(egui::Pos2::new(900.0, 500.0)), Some(bar), false),
+        ("指针在热区外偏下 → 隐藏", Some(egui::Pos2::new(900.0, 120.0)), Some(bar), false),
+    ];
+    let mut ok_all3 = true;
+    let mut detail3 = String::new();
+    for (name, p, rect, want) in cases3 {
+        let got = crate::app::toolbar_visible(true, false, p, rect, false);
+        if got != want {
+            ok_all3 = false;
+            detail3.push_str(&format!("{name} 期望 {want} 实得 {got}；"));
+        }
+    }
+    // 无书 / 沉浸模式 / 面板打开 三种覆盖情形
+    for (name, has_book, immersive, panel, want) in [
+        ("未打开书 → 隐藏", false, false, false, false),
+        ("沉浸模式 → 隐藏", true, true, false, false),
+        ("帮助面板打开 → 显示", true, false, true, true),
+    ] {
+        let got = crate::app::toolbar_visible(has_book, immersive, None, None, panel);
+        if got != want {
+            ok_all3 = false;
+            detail3.push_str(&format!("{name} 期望 {want} 实得 {got}；"));
+        }
+    }
+    if detail3.is_empty() {
+        detail3 = "7/7 组合均符合预期（热区高度 86px）".to_string();
+    }
+    r.check("左上角菜单栏鼠标靠近才显示", ok_all3, detail3);
+
+    // 7.0c 图片纹理淘汰：正在显示的图片不能被优先淘汰。
+    //      这是「小图片抖动 / 有的地方出现有的地方不出现」循环的根因：
+    //      淘汰 → 补图 → 再淘汰，画面在灰块与原图之间来回跳。
+    let cand = [(3u64, false), (1u64, true), (2u64, true)];
+    let v1 = crate::app::evict_victim(&cand);
+    // 全部被保护时退回纯 LRU
+    let cand_pin = [(5u64, true), (2u64, true)];
+    let v2 = crate::app::evict_victim(&cand_pin);
+    let empty: [(u64, bool); 0] = [];
+    let v3 = crate::app::evict_victim(&empty);
+    r.check(
+        "图片纹理淘汰：正在显示的图片优先保留（消除小图抖动）",
+        v1 == Some(0) && v2 == Some(1) && v3.is_none(),
+        format!(
+            "混合候选淘汰下标={v1:?}（期望 0，即唯一未被保护的项）；全保护时退化为 LRU={v2:?}（期望 1）；空缓存={v3:?}（期望 None）"
+        ),
+    );
+
     // 7.1 拖放打开：frame() 里 handle_dropped 唯一的分支入口是 pick_epub_from_drop，
     //     这里注入资源管理器拖放实际会给出的各种路径形态，验证整条判定链路能选中 EPUB。
     let own = path.to_path_buf();
@@ -1098,11 +1232,23 @@ pub fn run(path: &Path) -> i32 {
                     bad.push(format!("块{}: 段左偏移为负 {:.2}", seg.block, seg.indent));
                 }
                 let x0 = seg.indent + seg.align_dx; // 与 app.rs 的绘制原点保持一致
+                // 绘制口径检查：绘制层按 `text_seg_clip` 裁剪每个片段，裁剪框必须
+                // 覆盖片段的全部字形行框。旧版裁剪框以绘制原点为左沿（`[x, x+w]`），
+                // 而居中/右对齐的 galley 字形落在 `[-w/2, +w/2]` / `[-w, 0]`，
+                // 左半部分被裁掉——「原书样式下标题缺字」的根因。只检查列边界
+                // （下方 minx/maxx）发现不了，必须连同裁剪框一起校验。
+                let clipr = crate::app::ReaderApp::text_seg_clip(x0, 0.0, galley.size().x, seg.height, galley);
                 for (i, row) in galley.rows.iter().enumerate() {
                     rows += 1;
                     let rc = row.rect();
                     let minx = x0 + rc.min.x;
                     let maxx = x0 + rc.max.x;
+                    if minx < clipr.min.x - 0.5 || maxx > clipr.max.x + 0.5 {
+                        bad.push(format!(
+                            "块{} 第{}行: 字形[{:.1},{:.1}] 超出绘制裁剪框[{:.1},{:.1}]",
+                            seg.block, i, minx, maxx, clipr.min.x, clipr.max.x
+                        ));
+                    }
                     if minx < -1.0 {
                         bad.push(format!("块{} 第{}行: 左端 {:.1} 越出列左", seg.block, i, minx));
                     } else if maxx > col_w + 1.0 {
@@ -1800,6 +1946,45 @@ pub fn run(path: &Path) -> i32 {
         lead_q_detail,
     );
 
+    // 7.7e2 翻页命中排版缓存时，纹理保护集要按「当前页引用到的图片」刷新。
+    // 旧实现只在排版结果回传时设置保护集，翻页后新页的小图没被保护，插入其它
+    // 纹理时可能被当作最久未用淘汰，再触发补图重排，表现为小图闪烁 / 时有时无。
+    let (pin_ok, pin_detail) = match lead {
+        Some(s) => {
+            let page = d_forum
+                .pages
+                .iter()
+                .position(|p| s.y + 0.01 >= p.y0 && s.y < p.y1)
+                .unwrap_or(0);
+            let pins = crate::app::page_image_paths(&d_forum, page, 1);
+            let hit = s
+                .lead
+                .as_ref()
+                .map(|ld| pins.iter().any(|p| p == &ld.path))
+                .unwrap_or(false);
+            let sorted = pins.windows(2).all(|w| w[0] <= w[1]);
+            let dedup = {
+                let mut u = pins.clone();
+                u.dedup();
+                u.len() == pins.len()
+            };
+            (
+                hit && sorted && dedup && !pins.is_empty(),
+                format!(
+                    "第 {page} 页收集到 {} 个图片路径，含段首头像={hit}，有序去重={}",
+                    pins.len(),
+                    sorted && dedup
+                ),
+            )
+        }
+        None => (false, "未找到段首头像，无法校验当前页保护集".to_string()),
+    };
+    r.check(
+        "图片保护集：翻页后按当前页刷新（含行内小图，消除抖动）",
+        pin_ok,
+        pin_detail,
+    );
+
     // 7.7f 收窄版心后正文仍然不越界：seg.indent 是相对版心左的块偏移，
     // 绘制原点已是「列左 + margin_left」，所以这里按 [0, col_width] 判定。
     let (mut f_rows, mut f_bad) = hclip_scan(&d_forum, COL_W);
@@ -1832,6 +2017,68 @@ pub fn run(path: &Path) -> i32 {
         },
     );
 
+    // ---------------- fixed-layout：页面内嵌 <style> 的 transform 必须生效
+    // DK 一类图文书的版式写在页面内的 <style> 里（#TextContainer{transform:scale(..)}），
+    // 早年 xmlparse 直接把 style 内容整段丢弃，导致文字坐标不缩放、全部画到页面外，
+    // 表现就是「文字浮在图片上 / 后续页面排不出来」。这里固定一段同构 HTML 做回归。
+    let page_html = concat!(
+        "<html><head>",
+        "<meta name=\"viewport\" content=\"width=1000, height=1400\"/>",
+        "<style type=\"text/css\"><!--\n",
+        "#TextContainer1 {\n",
+        "  -webkit-transform:scale(0.25);\n",
+        "  transform:scale(0.25);\n",
+        "  -webkit-transform-origin:left bottom;\n",
+        "  transform-origin:left bottom;\n",
+        "  position:absolute; left:0px; bottom:0px; width:2000px; height:4000px;\n",
+        "}\n--></style></head><body style=\"margin:0px;\">",
+        "<div id=\"PageContainer\" style=\"position:absolute;left:0px;top:0px;width:1000px;height:1400px;\">",
+        "<img id=\"Bg1\" src=\"bg1.jpg\" style=\"position:absolute;left:0px;top:0px;width:1000px;height:1400px;\"/>",
+        "<div id=\"TextContainer1\"><span style=\"position:absolute;left:100px;bottom:200px;font-size:80px;\">Hello</span></div>",
+        "</div></body></html>"
+    );
+    let page_doc = crate::xmlparse::parse(page_html);
+    let style_kept = page_doc
+        .find("style")
+        .map(|n| {
+            n.text.contains("transform")
+                || n.seq.iter().any(|it| match it {
+                    crate::xmlparse::SeqItem::Text(t) => t.contains("transform"),
+                    _ => false,
+                })
+        })
+        .unwrap_or(false);
+    r.check(
+        "页面内嵌 <style> 的 CSS 文本不被丢弃",
+        style_kept,
+        if style_kept { "style 节点保留 transform 声明" } else { "style 节点为空" },
+    );
+    let empty_css = crate::fixed::MiniCss::parse(&[]);
+    let fx = crate::fixed::extract(page_html, "", &empty_css);
+    let hello = fx.as_ref().and_then(|pg| {
+        pg.items.iter().find_map(|it| match it {
+            crate::fixed::FixedItem::Text(t) if t.text.trim() == "Hello" => Some((t.pos, t.font_px)),
+            _ => None,
+        })
+    });
+    // 未应用 scale 时是 (100, ..) 且 fs=80；应用后 x 缩到 25、字号缩到 20，
+    // 并且一定落在页面范围内（y 的精确值依赖容器高度推算，只校验在页内）。
+    let fixed_ok = matches!(hello, Some((pos, fs))
+        if (pos.x - 25.0).abs() < 3.0
+            && (fs - 20.0).abs() < 1.5
+            && pos.y >= 0.0
+            && pos.y <= 1400.0);
+    r.check(
+        "fixed 版式：页面内 <style> 的 scale 缩放作用到文字坐标",
+        fixed_ok,
+        match hello {
+            Some((pos, fs)) => format!(
+                "Hello @ ({:.1},{:.1}) fs={:.1}，期望 x=25 fs=20 且 y 在 0~1400 页内",
+                pos.x, pos.y, fs
+            ),
+            None => "未解析出 Hello 文本项".to_string(),
+        },
+    );
     r.line("");
     r.line(format!(
         "总计: {} 项，通过 {}，失败 {}，耗时 {:.0} ms",
@@ -2192,6 +2439,100 @@ pub fn diag(path: &Path) -> i32 {
     0
 }
 
+/// 固定版式诊断：`--fixed <file.epub>`
+///
+/// 「文字浮在图片上」这类整页图文书，一旦被当成流式文本排版就会错位。
+/// 这个入口逐章打印识别结果（页面尺寸 / 图片数 / 文字数 / 旋转片段），
+/// 并列出首个固定页的文字坐标，用来核对还原坐标是否与原书一致。
+pub fn fixed(path: &Path) -> i32 {
+    let mut epub = match Epub::open(path) {
+        Ok(e) => e,
+        Err(e) => {
+            println!("打开失败: {e}");
+            return 2;
+        }
+    };
+    let sources = crate::bg::collect_css(&mut epub);
+    let texts: Vec<&str> = sources.iter().map(|(_, t)| t.as_str()).collect();
+    let mini = crate::fixed::MiniCss::parse(&texts);
+    println!(
+        "spine {} 章，样式表 {} 份，MiniCss 类 {} 条",
+        epub.spine.len(),
+        sources.len(),
+        mini.len()
+    );
+
+    let mut fixed_pages = 0usize;
+    let mut detail_printed = false;
+    for idx in 0..epub.spine.len() {
+        let href = epub.spine[idx].clone();
+        let Some(bytes) = epub.read_file(&href) else {
+            println!("章 {idx:3} 读取失败：{href}");
+            continue;
+        };
+        let text = util::decode_text(&bytes);
+        let base = util::parent_dir(&href);
+        let rough = crate::bg::looks_fixed_page(&text);
+        let page = crate::fixed::extract(&text, &base, &mini);
+        match (page, rough) {
+            (Some(p), _) => {
+                fixed_pages += 1;
+                let imgs = p.image_paths();
+                let mut n_text = 0usize;
+                let mut n_rot = 0usize;
+                let mut first_text = String::new();
+                for it in &p.items {
+                    if let crate::fixed::FixedItem::Text(t) = it {
+                        n_text += 1;
+                        if t.angle.abs() > 0.002 {
+                            n_rot += 1;
+                        }
+                        if first_text.is_empty() {
+                            first_text = t.text.chars().take(24).collect();
+                        }
+                    }
+                }
+                println!(
+                    "章 {idx:3} FIXED {:.1}x{:.1} items={} 图={} 文字={} 旋转={} 首段={:?}",
+                    p.width,
+                    p.height,
+                    p.items.len(),
+                    imgs.len(),
+                    n_text,
+                    n_rot,
+                    first_text
+                );
+                if !detail_printed && n_text > 0 {
+                    detail_printed = true;
+                    println!("  坐标样本（页面逻辑坐标，左上角原点）：");
+                    let mut shown = 0;
+                    for it in &p.items {
+                        if let crate::fixed::FixedItem::Text(t) = it {
+                            println!(
+                                "    ({:7.1},{:7.1}) fs={:5.1} ls={:4.2} ang={:+.2} {:?}",
+                                t.pos.x,
+                                t.pos.y,
+                                t.font_px,
+                                t.letter_spacing,
+                                t.angle,
+                                t.text.chars().take(18).collect::<String>()
+                            );
+                            shown += 1;
+                            if shown >= 6 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            (None, true) => println!("章 {idx:3} 有固定版式特征但解析失败：{href}"),
+            (None, false) => println!("章 {idx:3} 流式：{href}"),
+        }
+    }
+    println!("\n合计：{} 章中 {} 章按整页版式还原", epub.spine.len(), fixed_pages);
+    if fixed_pages == 0 { 1 } else { 0 }
+}
+
 /// 版式量化诊断（`epubrust --layout <file.epub>`）。
 ///
 /// 用**当前真实默认设置**（含 `Settings::load` 的迁移结果）和真实书内 CSS 构建
@@ -2267,7 +2608,39 @@ pub fn layout(path: &Path) -> i32 {
         let text = util::decode_text(&bytes);
         let base = util::parent_dir(&href);
         let title = epub.chapter_title(idx);
+        let t_parse = std::time::Instant::now();
         let ch = html::parse_chapter(&text, &base, &title, &eng, &popts);
+        out.push_str(&format!(
+            "  [timing] 章 {idx} 解析耗时={}ms text={}KB\n",
+            t_parse.elapsed().as_millis(),
+            text.len() / 1024
+        ));
+        // 超大章：只诊断第一片（与阅读器一致按块分片），否则整章排版要按分钟计
+        if ch.blocks.len() > crate::bg::CHUNK_BLOCKS {
+            let t0 = std::time::Instant::now();
+            let doc = pagination::build_doc_range(
+                &ctx,
+                &ch,
+                &st,
+                col_w,
+                col_h,
+                &colors,
+                &|_| None,
+                0,
+                crate::bg::CHUNK_BLOCKS,
+            );
+            out.push_str(&format!(
+                "\n章 {idx} [{title}] blocks={} 分片排版 [{}, {}) 耗时={:.0}ms segs={} pages={} has_more={}\n",
+                ch.blocks.len(),
+                0,
+                crate::bg::CHUNK_BLOCKS,
+                t0.elapsed().as_millis(),
+                doc.segs.len(),
+                doc.pages.len(),
+                doc.has_more()
+            ));
+            continue;
+        }
         let doc = pagination::build_doc(&ctx, &ch, &st, col_w, col_h, &colors, &|_| None);
         out.push_str(&format!(
             "\n章 {idx} [{title}] blocks={} segs={} boxes={} pages={} base_px={:.2}\n",
@@ -2325,24 +2698,104 @@ pub fn layout(path: &Path) -> i32 {
         // 卡片盒节奏：只看「高度像楼层卡片」的盒子（60~200px），列出盒高与相邻间隙
         let mut cards: Vec<String> = Vec::new();
         let mut card_gaps: Vec<f32> = Vec::new();
-        let mut prev: Option<(usize, f32)> = None;
+        // 全量诊断：所有装饰盒按页相邻，记录 (间隙, 页, 上盒底, 下盒顶, 上盒高)
+        let mut all_gaps: Vec<(f32, usize, f32, f32, f32)> = Vec::new();
+        let mut prev: Option<(usize, f32, f32)> = None;
         for br in doc.boxes.iter() {
             let h = br.rect.height();
             let top = br.rect.top();
-            if !(60.0..=200.0).contains(&h) {
-                continue;
-            }
-            if let Some((pp, pb)) = prev {
+            if let Some((pp, pb, ph)) = prev {
                 if pp == br.page {
-                    card_gaps.push(top - pb);
+                    all_gaps.push((top - pb, pp, pb, top, ph));
+                    if (60.0..=200.0).contains(&h) && (60.0..=200.0).contains(&ph) {
+                        card_gaps.push(top - pb);
+                    }
                 }
             }
-            prev = Some((br.page, br.rect.bottom()));
+            prev = Some((br.page, br.rect.bottom(), h));
             if cards.len() < 12 {
                 cards.push(format!("p{} top{top:.1} h{h:.1}", br.page));
             }
         }
+        all_gaps.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        let tight: Vec<String> = all_gaps
+            .iter()
+            .take(10)
+            .map(|(g, p, pb, pt, ph)| {
+                format!("gap={:.1} p{p} 上盒底{pb:.1} h{ph:.1} 下盒顶{pt:.1}", g)
+            })
+            .collect();
+        out.push_str(&format!("  最紧相邻盒(全量): {tight:?}\n"));
+        // 页边界贴线诊断：上一页盒底几乎顶到页底、同时下一页盒顶几乎顶到页顶时，
+        // 这两条框线在文档坐标里几乎重合，视觉上就是「上下两条线贴在一起」。
+        let mut seam: Vec<String> = Vec::new();
+        for (pi, p) in doc.pages.iter().enumerate() {
+            let bot_gap = doc
+                .boxes
+                .iter()
+                .filter(|b| b.page == pi)
+                .map(|b| p.y1 - b.rect.bottom())
+                .fold(f32::MAX, f32::min);
+            let top_gap = doc
+                .boxes
+                .iter()
+                .filter(|b| b.page == pi + 1)
+                .map(|b| b.rect.top() - p.y1)
+                .fold(f32::MAX, f32::min);
+            if bot_gap < 3.0 && top_gap < 3.0 && seam.len() < 10 {
+                let up = doc
+                    .boxes
+                    .iter()
+                    .filter(|b| b.page == pi)
+                    .min_by(|a, b| {
+                        (p.y1 - a.rect.bottom())
+                            .partial_cmp(&(p.y1 - b.rect.bottom()))
+                            .unwrap()
+                    });
+                let dn = doc
+                    .boxes
+                    .iter()
+                    .filter(|b| b.page == pi + 1)
+                    .min_by(|a, b| {
+                        (a.rect.top() - p.y1)
+                            .partial_cmp(&(b.rect.top() - p.y1))
+                            .unwrap()
+                    });
+                let u = up
+                    .map(|b| format!("h{:.0} f{} l{}", b.rect.height(), b.first, b.last))
+                    .unwrap_or_default();
+                let d = dn
+                    .map(|b| format!("h{:.0} f{} l{}", b.rect.height(), b.first, b.last))
+                    .unwrap_or_default();
+                seam.push(format!(
+                    "p{pi} 底距{bot_gap:.1} 下页顶距{top_gap:.1} 上盒[{u}] 下盒[{d}]"
+                ));
+            }
+        }
+        out.push_str(&format!("  页边界贴线: {seam:?}\n"));
         out.push_str(&format!("  卡片盒(60~200px): {cards:?}\n"));
+        // 圆角诊断：确认 border-radius 是否真的进到装饰盒事实里
+        let mut radii: Vec<String> = Vec::new();
+        for br in doc.boxes.iter() {
+            let h = br.rect.height();
+            if !(60.0..=200.0).contains(&h) {
+                continue;
+            }
+            if radii.len() >= 10 {
+                break;
+            }
+            radii.push(format!(
+                "r={:.1} first={} last={} bt={} bb={} bl={} br={}",
+                br.facts.radius_px,
+                br.first,
+                br.last,
+                br.facts.b_top.is_some(),
+                br.facts.b_bottom.is_some(),
+                br.facts.b_left.is_some(),
+                br.facts.b_right.is_some(),
+            ));
+        }
+        out.push_str(&format!("  卡片圆角: {radii:?}\n"));
         out.push_str(&format!(
             "  卡片间隙(同页相邻): {:?}\n",
             card_gaps
@@ -2380,6 +2833,102 @@ pub fn layout(path: &Path) -> i32 {
         .unwrap_or_else(|| std::env::temp_dir().join("epubrust_layout.txt"));
     let _ = std::fs::write(&out_path, &out);
     println!("layout written: {}", out_path.display());
+    0
+}
+
+/// 列出各章插图段所在 block 与页码（`epubrust --imgmap <file.epub>`）。
+/// 交互验证时用输出里的 chapter/block 写入 settings.positions，直接定位到含图页，
+/// 避免依赖键盘 / 滚轮合成事件翻页（这些事件在部分会话里无法送达窗口）。
+pub fn imgmap(path: &Path) -> i32 {
+    let mut epub = match Epub::open(path) {
+        Ok(e) => e,
+        Err(e) => {
+            println!("打开失败: {e}");
+            return 2;
+        }
+    };
+    let (s, _warn) = Settings::load();
+    let (win_w, win_h) = (1584.0f32, 861.0f32);
+    let (top_bar, bottom_bar, gutter) = (34.0f32, 22.0f32, 16.0f32);
+    let usable_w = win_w - 2.0 * s.margin - gutter;
+    let usable_h = (win_h - top_bar - bottom_bar) - 12.0 - 6.0;
+    let cols = if s.columns >= 2 && usable_w >= 620.0 {
+        s.columns
+    } else {
+        1
+    };
+    let gap = s.column_gap;
+    let col_w = ((usable_w - gap * cols.saturating_sub(1) as f32) / cols as f32).max(60.0);
+    let col_h = usable_h.max(60.0);
+
+    let sources = crate::bg::collect_css(&mut epub);
+    let sheets: Vec<Arc<css::Sheet>> = sources
+        .iter()
+        .map(|(_, t)| Arc::new(css::parse_sheet(t)))
+        .collect();
+    let cfg = css::StyleConfig::default();
+    let eng = css::Engine::build(&cfg, &sheets, None);
+    let popts = html::ParseOpts::from_config(&cfg, s.line_spacing);
+    let st = TextStyle {
+        font_size: s.font_size,
+        line_spacing: s.line_spacing,
+        margin: s.margin,
+        column_gap: s.column_gap,
+        columns: cols,
+    };
+    let colors = theme::by_index(s.theme).colors();
+    let ctx = egui::Context::default();
+    let limit: usize = std::env::var("EPUBRUST_IMGMAP_CHAPTERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8);
+    let mut total = 0usize;
+    for idx in 0..epub.spine.len().min(limit) {
+        let href = epub.spine[idx].clone();
+        let Some(bytes) = epub.read_file(&href) else {
+            continue;
+        };
+        let text = util::decode_text(&bytes);
+        let base = util::parent_dir(&href);
+        let title = epub.chapter_title(idx);
+        let ch = html::parse_chapter(&text, &base, &title, &eng, &popts);
+        // 只为定位插图所在 block：像素尺寸给一个占位值，避免在无纹理上下文里
+        // 逐张解码（尺寸不准只会影响本命令里的页码估算，不影响 block 定位）。
+        let doc = pagination::build_doc(&ctx, &ch, &st, col_w, col_h, &colors, &|_| {
+            Some((600.0, 400.0))
+        });
+        let mut head = false;
+        for seg in doc.segs.iter() {
+            let pagination::SegKind::Image { path: src, size } = &seg.kind else {
+                continue;
+            };
+            if !head {
+                println!(
+                    "CH {idx} [{title}] blocks={} segs={} pages={}",
+                    ch.blocks.len(),
+                    doc.segs.len(),
+                    doc.pages.len()
+                );
+                head = true;
+            }
+            let page = doc
+                .pages
+                .iter()
+                .position(|p| seg.y >= p.y0 - 0.01 && seg.y < p.y1 - 0.01);
+            println!(
+                "  block={} page={:?} y={:.1} size={:.0}x{:.0} src={}",
+                seg.block, page, seg.y, size.x, size.y, src
+            );
+            total += 1;
+            if total >= 40 {
+                break;
+            }
+        }
+        if total >= 40 {
+            break;
+        }
+    }
+    println!("total images found: {total}");
     0
 }
 

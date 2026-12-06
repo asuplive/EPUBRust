@@ -1,14 +1,13 @@
-//! 后台工作线程：EPUB 打开、章节解析、分页排版、图片解码全部在独立线程执行，
+//! 后台工作线程：EPUB 打开、章节解析、分页排版、图片解码全部在独立线程执行。
 //! 只把结果（纹理句柄 + 排版好的 [`Doc`]）通过 channel 回传 UI 线程。
 //!
 //! 设计要点：
 //! * UI 线程不再做任何 zip 解压 / XML 解析 / 文字排版 / 图片解码，打开大书时窗口
-//!   始终可拖动、可响应；
+//!   始终可拖动、可响应。
 //! * `generation` 计数用于丢弃过期结果：窗口缩放或快速切章时旧任务的结果会被忽略，
-//!   后台线程在开始耗时工作前也会先检查自己是否已经过期，避免无谓计算堆积；
+//!   后台线程在开始耗时工作前也会先检查自己是否已经过期，避免无谓计算堆积。
 //! * 章节缓存按条数有界（[`CHAPTER_CACHE_CAP`]），图片原始尺寸缓存只保存宽高
-//!   （每张约 16 字节），纹理本体由 UI 线程的 LRU 持有，便于统一淘汰。
-
+//!   （每张约 16 字节），纹理本体由 UI 线程按 LRU 持有，便于统一淘汰。
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,18 +19,26 @@ use egui::{Context, TextureHandle, Vec2};
 
 use crate::css;
 use crate::epub::Epub;
+use crate::fixed;
 use crate::fonts::{self, EmbeddedFace};
 use crate::html::{self, BlockKind, Chapter};
 use crate::pagination::{self, Colors, Doc, TextStyle};
 use crate::util;
 
-/// 单张图片解码后允许的最大边长（像素）
+/// 单张图片解码后允许的最大边长（像素）。
 pub const IMG_MAX_EDGE: u32 = 2048;
-/// 单张图片允许的最大像素数，超过则继续降采样（控制单图显存占用）
+/// 单张图片允许的最大像素数，超过则继续降采样（控制单图显存占用）。
 pub const IMG_MAX_PIXELS: u64 = 4_000_000;
 /// 章节缓存条数上限（当前章 + 前后若干章）
 const CHAPTER_CACHE_CAP: usize = 4;
-/// 封面纹理的目标边长（像素）
+/// 单次排版的块数上限（分片排版）。
+///
+/// 知乎合集这类书一章能有 12 万块 / 13 万个 `<img>`，一次排完整章要按分钟计，
+/// UI 只能停在「正在排版」，12 秒兜底超时后直接报错、用户看到的就是
+/// 「这一章根本排不出来」。分片后首片只排这么几百块，首屏百毫秒级可见，
+/// 翻到片末再续排下一片并接在后面。
+pub const CHUNK_BLOCKS: usize = 400;
+/// 封面纹理的目标边长（像素）。
 const COVER_EDGE: u32 = 512;
 
 /// 排版缓存键：任一字段变化都需要重新排版。
@@ -47,14 +54,14 @@ pub struct LayoutKey {
     pub style: u64,
 }
 
-/// 拍平后的目录条目（供侧栏渲染）
+/// 拍平后的目录条目（供侧栏渲染）。
 pub struct FlatToc {
     pub level: usize,
     pub title: String,
     pub spine: Option<usize>,
 }
 
-/// 打开成功后的书籍元数据（UI 线程只需要这些，不再持有 `Epub`）
+/// 打开成功后的书籍元数据（UI 线程只需要这些，不再持有 `Epub`）。
 pub struct BookMeta {
     pub path: String,
     pub spine_len: usize,
@@ -64,10 +71,10 @@ pub struct BookMeta {
     pub cover: Option<(TextureHandle, u64)>,
     /// spine 顺序的 zip 内路径（供内部链接跳章匹配）
     pub spine: Vec<String>,
-    /// 书内样式表数量与总字节数（界面提示用）
+    /// 书内样式表数量与总字节数（界面提示用）。
     pub css_files: usize,
     pub css_bytes: usize,
-    /// 书内 `@font-face` 声明的字体（已通过 SFNT 校验，可直接注册）
+    /// 书内 `@font-face` 声明的字体（已通过 SFNT 校验，可直接注册）。
     pub faces: Vec<EmbeddedFace>,
     /// 检测到但不可用（缺失 / 损坏 / 非 ttf-otf）的字体数量
     pub bad_faces: usize,
@@ -109,6 +116,10 @@ pub enum Job {
         have: Vec<String>,
         /// 只补解码这些图片（为空表示按章节内全部图片处理）
         only: Vec<String>,
+        /// 本次排版从第几块开始（分片排版；0 表示从章首）
+        block_from: usize,
+        /// 本次排版到第几块结束（不含）；0 表示默认只排一片 [`CHUNK_BLOCKS`]
+        block_end: usize,
     },
 }
 
@@ -131,7 +142,7 @@ pub fn accept_open(seq: u64, open_seq: u64) -> bool {
     seq == open_seq
 }
 
-/// UI 线程持有的后台线程句柄
+/// UI 线程持有的后台线程句柄。
 pub struct Worker {
     tx: Sender<Job>,
     rx: Receiver<Res>,
@@ -154,11 +165,12 @@ impl Worker {
             epub: None,
             chapters: ChapterCache::new(),
             book_css: Vec::new(),
+            fixed_css: None,
             sizes: HashMap::new(),
             failed: HashSet::new(),
             path: String::new(),
         };
-        // 独立线程，栈给足（XML / HTML 解析存在递归）
+        // 独立线程，栈给足（XML / HTML 解析存在递归）。
         let _ = thread::Builder::new()
             .name("epubrust-worker".to_string())
             .stack_size(8 * 1024 * 1024)
@@ -171,7 +183,7 @@ impl Worker {
         }
     }
 
-    /// 递增并返回新的打开代号：只有最新一次打开的结果会被 UI 采纳，
+    /// 递增并返回新的打开代号：只有最新一次打开的结果会被 UI 采纳。
     /// 排版任务不再参与该代号，避免排版把还在排队的打开结果判为过期而丢弃。
     pub fn mark_open(&self) -> u64 {
         self.latest_open.fetch_add(1, Ordering::Relaxed) + 1
@@ -186,7 +198,7 @@ impl Worker {
         let _ = self.tx.send(job);
     }
 
-    /// 非阻塞取一个结果
+    /// 非阻塞取一个结果。
     pub fn try_recv(&self) -> Option<Res> {
         self.rx.try_recv().ok()
     }
@@ -199,8 +211,14 @@ struct Inner {
     epub: Option<Epub>,
     path: String,
     chapters: ChapterCache,
-    /// 打开的书的样式表（manifest 中 text/css，已解析）
+    /// 打开的书的样式表（manifest 里 text/css，已解析）。
     book_css: Vec<Arc<css::Sheet>>,
+    /// 固定版式专用样式索引（见 [`crate::fixed::MiniCss`]）。
+    ///
+    /// 整页图文书的 `Styles.css` 动辄上兆、几千条 `.tN/.fN/.fsN` 单类名规则，
+    /// 逐页过一次通用 CSS 引擎太慢，所以单独建一份只认单类名的轻量表。
+    /// 打开书时建一次，全书章节共用。
+    fixed_css: Option<Arc<fixed::MiniCss>>,
     /// 图片原始像素尺寸（只存宽高，体积可忽略）
     sizes: HashMap<String, (f32, f32)>,
     failed: HashSet<String>,
@@ -208,7 +226,7 @@ struct Inner {
 
 impl Inner {
     fn run(mut self, rx: Receiver<Job>) {
-        // 发送方（ReaderApp）被释放后 channel 关闭，线程自然退出
+        // 发送方（ReaderApp）被释放、channel 关闭，线程自然退出。
         for job in rx {
             match job {
                 Job::Open { seq, path } => self.open(seq, &path),
@@ -224,8 +242,22 @@ impl Inner {
                     ppp,
                     have,
                     only,
+                    block_from,
+                    block_end,
                 } => self.layout(
-                    seq, chapter, key, &style, &cfg, col_w, col_h, &colors, ppp, &have, &only,
+                    seq,
+                    chapter,
+                    key,
+                    &style,
+                    &cfg,
+                    col_w,
+                    col_h,
+                    &colors,
+                    ppp,
+                    &have,
+                    &only,
+                    block_from,
+                    block_end,
                 ),
             }
         }
@@ -248,7 +280,7 @@ impl Inner {
     fn open_inner(&mut self, path: &Path) -> Result<BookMeta, String> {
         let mut epub = Epub::open(path)?;
         if epub.spine.is_empty() {
-            return Err("该 EPUB 没有可阅读的章节（spine 为空）".to_string());
+            return Err("EPUB 的 spine 为空，没有可阅读的章节".to_string());
         }
         let path_str = path.display().to_string();
         let title = if epub.title.trim().is_empty() {
@@ -263,7 +295,7 @@ impl Inner {
             .and_then(|b| decode_image(&self.ctx, "__cover", &b, COVER_EDGE))
             .map(|(_, tex, bytes)| (tex, bytes));
         let spine = epub.spine.clone();
-        // 书内样式：manifest 中 text/css 资源 + @font-face 字体
+        // 书内样式：manifest 里的 text/css 资源 + @font-face 字体
         let css_sources = collect_css(&mut epub);
         let css_files = css_sources.len();
         let css_bytes = css_sources.iter().map(|(_, t)| t.len()).sum::<usize>();
@@ -271,6 +303,26 @@ impl Inner {
             .iter()
             .map(|(_, text)| Arc::new(css::parse_sheet(text)))
             .collect();
+        // 固定版式样式索引：只对「整页图文」类 EPUB 有用，其余书白白占内存，
+        // 所以先看样式表里有没有绝对定位 / transform 这类版式特征再决定建不建。
+        let looks_like_fixed_book = css_sources.iter().any(|(_, text)| {
+            text.contains("position:absolute")
+                || text.contains("position: absolute")
+                || text.contains("transform:")
+        });
+        self.fixed_css = if looks_like_fixed_book {
+            let texts: Vec<&str> = css_sources.iter().map(|(_, t)| t.as_str()).collect();
+            let idx = fixed::MiniCss::parse(&texts);
+            util::fixed_log(&format!(
+                "[open] fixed_book=true css_files={} mini_rules={}",
+                texts.len(),
+                idx.len()
+            ));
+            Some(Arc::new(idx))
+        } else {
+            util::fixed_log(&format!("[open] fixed_book=false css_files={}", css_files));
+            None
+        };
         let (faces, bad_faces) = collect_fonts(&mut epub, &css_sources);
         let meta = BookMeta {
             path: path_str.clone(),
@@ -308,6 +360,8 @@ impl Inner {
         ppp: f32,
         have: &[String],
         only: &[String],
+        block_from: usize,
+        block_end: usize,
     ) {
         if self.stale(seq) {
             return;
@@ -321,7 +375,7 @@ impl Inner {
             return;
         };
 
-        // 图片：先按列宽和 DPI 决定解码尺寸，再交给排版用
+        // 图片：先按列宽和 DPI 决定解码尺寸，再交给排版层。
         let mut textures: Vec<(String, Option<TextureHandle>, u64)> = Vec::new();
         let mut failed = 0usize;
         // 本章内「确定拿不到」的图片（本次新失败 + 之前已失败）必须回报给 UI。
@@ -332,7 +386,20 @@ impl Inner {
         let have_set: HashSet<&str> = have.iter().map(|s| s.as_str()).collect();
         let max_edge = ((col_w.max(120.0) * ppp.max(0.5) * 1.15).round() as u32)
             .clamp(240, IMG_MAX_EDGE);
-        let mut paths = chapter_images(&data);
+        // 本次要排的块数：显式给了结束块就用它（补图重排需要覆盖已排过的全部块），
+        // 否则默认只排一片。
+        let span = if block_end > block_from {
+            block_end - block_from
+        } else {
+            CHUNK_BLOCKS
+        };
+        let mut paths = if only.is_empty() {
+            // 只解码本次要排的这一片涉及的图片：整章十万级块里有上万个 `<img>`，
+            // 逐张解压 + 试探解码本身就是分钟级的开销，而首屏根本用不到。
+            chapter_images_range(&data, block_from, block_from.saturating_add(span))
+        } else {
+            chapter_images(&data)
+        };
         if !only.is_empty() {
             paths.retain(|s| only.iter().any(|o| o == s));
         }
@@ -368,11 +435,11 @@ impl Inner {
         }
 
         if self.stale(seq) {
-            return; // 纹理句柄随 Drop 回收，不污染最新结果
+            return; // 纹理句柄随 Drop 回收，不污染最新结果。
         }
 
         let sizes = &self.sizes;
-        let doc = pagination::build_doc(
+        let doc = pagination::build_doc_range(
             &self.ctx,
             &data,
             style,
@@ -380,6 +447,8 @@ impl Inner {
             col_h,
             colors,
             &|p| sizes.get(p).copied(),
+            block_from,
+            span,
         );
 
         let note = if failed > 0 {
@@ -400,7 +469,7 @@ impl Inner {
         self.ctx.request_repaint();
     }
 
-    /// 取章节数据（带条数上限的缓存）
+    /// 取章节数据（带条数上限的缓存）。
     ///
     /// 缓存键包含样式指纹与行距：切换样式模式 / 自定义 CSS / 微调后会重新解析，
     /// 保证 CSS 层叠结果真正作用于排版。
@@ -414,6 +483,8 @@ impl Inner {
         if let Some(c) = self.chapters.get(idx, fp) {
             return Some(c);
         }
+        // 先取出固定版式样式索引（下面要可变借用 self.epub）。
+        let fixed_css = self.fixed_css.clone();
         let epub = self.epub.as_mut()?;
         let href = epub.spine.get(idx)?.clone();
         let bytes = epub.read_file(&href)?;
@@ -433,20 +504,71 @@ impl Inner {
         };
         let engine = css::Engine::build(cfg, &self.book_css, chapter_sheet);
         let opts = html::ParseOpts::from_config(cfg, line_spacing);
-        let chapter = Arc::new(html::parse_chapter(&text, &base, &title, &engine, &opts));
+        let mut chapter = html::parse_chapter(&text, &base, &title, &engine, &opts);
+        // 整页图文（fixed-layout）：每章就是一张整页版面，文字靠绝对定位压在插图上。
+        // 这类书走流式排版必然错位（文字被挤到图片下方、后续章节也排不开），
+        // 所以这里单独识别一次，交给排版层按固定页还原。
+        if let Some(css) = fixed_css.as_deref() {
+            if looks_fixed_page(&text) {
+                match fixed::extract(&text, &base, css) {
+                    Some(page) => {
+                        util::fixed_log(&format!(
+                            "[chapter] idx={} href={} FIXED size={:.1}x{:.1} items={} text={}",
+                            idx,
+                            href,
+                            page.width,
+                            page.height,
+                            page.items.len(),
+                            page.items
+                                .iter()
+                                .filter(|i| matches!(i, fixed::FixedItem::Text(_)))
+                                .count()
+                        ));
+                        chapter.fixed = Some(page);
+                    }
+                    None => util::fixed_log(&format!(
+                        "[chapter] idx={} href={} looks_fixed_but_extract_none",
+                        idx, href
+                    )),
+                }
+            } else {
+                util::fixed_log(&format!(
+                    "[chapter] idx={} href={} not_fixed_page",
+                    idx, href
+                ));
+            }
+        } else {
+            util::fixed_log(&format!("[chapter] idx={} href={} no_fixed_css", idx, href));
+        }
+        let chapter = Arc::new(chapter);
         self.chapters.put(idx, fp, chapter.clone());
         Some(chapter)
     }
 }
 
+/// 章节是否具备「整页图文」的外形特征（先粗筛，再交给 [`fixed::extract`] 精解析）。
+///
+/// 普通流式书既不写数字尺寸的 viewport，也不用绝对定位摆字；两者同时出现才值得
+/// 走固定版式解析。这样既不给正常书籍增加开销，也不至于把它们误判成整页版式。
+pub fn looks_fixed_page(html: &str) -> bool {
+    let has_viewport = html.contains("name=\"viewport\"") || html.contains("name='viewport'");
+    if !has_viewport {
+        return false;
+    }
+    html.contains("position:absolute")
+        || html.contains("position: absolute")
+        || html.contains("transform:scale")
+        || html.contains("transform: scale")
+}
+
 /// 章节缓存的样式维度：模式 / 书内 CSS / 自定义 CSS / 微调 / 行距
 fn chapter_fingerprint(cfg: &css::StyleConfig, line_spacing: f32) -> u64 {
-    // line_spacing 先量化成 1/1000，避免浮点抖动导致缓存不停失效
+    // line_spacing 先量化成 1/1000，避免浮点抖动导致缓存不停失效。
     let ls = (line_spacing * 1000.0).round().max(0.0) as u64;
     cfg.fingerprint() ^ ls.wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
-/// 收集 manifest 里的样式表（zip 内路径 + 原文），损坏的样式直接跳过
+/// 收集 manifest 里的样式表（zip 内路径 + 原文），损坏的样式直接跳过。
 pub(crate) fn collect_css(epub: &mut Epub) -> Vec<(String, String)> {
     let list: Vec<String> = epub
         .manifest
@@ -479,7 +601,7 @@ fn collect_fonts(
     epub: &mut Epub,
     css_sources: &[(String, String)],
 ) -> (Vec<EmbeddedFace>, usize) {
-    /// 单个字体文件上限（超出视为异常，避免内存暴涨）
+    /// 单个字体文件上限（超出视为异常，避免内存暴涨）。
     const MAX_FONT_BYTES: usize = 16 * 1024 * 1024;
     let mut out: Vec<EmbeddedFace> = Vec::new();
     let mut bad = 0usize;
@@ -580,25 +702,41 @@ impl ChapterCache {
 
 /// 本章涉及的图片路径（去重、保持顺序）
 ///
-/// 除块级 `Image / Cover` 外，还必须收集**行内小图**（论坛楼号头像 `block.lead_img`）：
-/// 头像在排版层被转成 `Seg.lead` 单独绘制，既不经过 `BlockKind::Image` 分支，
-/// 也不会进入 `missing_images()` 的旧判定，导致纹理永远不加载、只画灰方块。
+/// 除块级 `Image / Cover` 外，还必须收集**行内小图**（论坛楼号头像、`block.lead_img`）：
+/// 头像在排版层被转成 `Seg.lead` 单独绘制，既不经 `BlockKind::Image` 分支，
+/// 也不会进 `missing_images()` 的旧判定，导致纹理永远不加载、只画灰方块。
 fn chapter_images(ch: &Chapter) -> Vec<String> {
+    chapter_images_range(ch, 0, usize::MAX)
+}
+
+/// 本章某个块区间 `[from, to)` 涉及的图片路径（去重、保持顺序）。
+///
+/// 去重必须用 `HashSet`：知乎合集这类书一章上万个 `<img>`，旧实现用
+/// `Vec::iter().any()` 边查边插，是 O(n²) 的字符串比较（上亿次），
+/// 单是收集图片路径就能吃掉十几秒。
+fn chapter_images_range(ch: &Chapter, from: usize, to: usize) -> Vec<String> {
+    // 固定版式：图片全部挂在整页版面上，流式解析出来的块基本是空的。
+    // 若不在这里补上，背景大图和插图都不会被解码，整页只剩文字。
+    if let Some(fx) = &ch.fixed {
+        return fx.image_paths();
+    }
     let mut out: Vec<String> = Vec::new();
-    let mut keep = |src: &str, out: &mut Vec<String>| {
-        if !out.iter().any(|s| s == src) {
+    let mut seen: HashSet<String> = HashSet::new();
+    let end = to.min(ch.blocks.len());
+    let mut keep = |src: &str, out: &mut Vec<String>, seen: &mut HashSet<String>| {
+        if seen.insert(src.to_string()) {
             out.push(src.to_string());
         }
     };
-    for b in &ch.blocks {
+    for b in ch.blocks.iter().take(end).skip(from) {
         if let Some(img) = &b.lead_img {
-            keep(&img.src, &mut out);
+            keep(&img.src, &mut out, &mut seen);
         }
         if !matches!(b.kind, BlockKind::Image | BlockKind::Cover) {
             continue;
         }
         let Some(img) = &b.image else { continue };
-        keep(&img.src, &mut out);
+        keep(&img.src, &mut out, &mut seen);
     }
     out
 }
@@ -684,7 +822,7 @@ pub fn missing_images(doc: &Doc, page: usize, cols: usize, has: &dyn Fn(&str) ->
                     out.push(path.clone());
                 }
             }
-            // 行内小图（楼号头像）同样要预取：否则绘制层拿不到纹理，只能画灰方块
+            // 行内小图（楼号头像）同样要预取：否则绘制层拿不到纹理，只能画灰方块。
             if let Some(ld) = &seg.lead {
                 if !has(&ld.path) && !out.iter().any(|s| s == &ld.path) {
                     out.push(ld.path.clone());

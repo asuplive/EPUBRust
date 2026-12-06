@@ -33,12 +33,20 @@ const BOTTOM_BAR_H: f32 = 22.0;
 const SCROLLBAR_GUTTER_W: f32 = 16.0;
 /// 空闲多少秒后自动隐藏工具栏
 const IDLE_HIDE_SECS: f64 = 3.0;
+/// 左上角菜单栏的「靠近」热区：指针纵向进入 `TOP_BAR_H + 本值` 以内就露出工具栏。
+/// 菜单栏不再按空闲计时自动隐藏，而是跟随指针靠近 / 远离，正文始终占据完整版面。
+const TOOLBAR_REVEAL_PAD: f32 = 52.0;
 /// 双栏所需的最小可用宽度，低于此值自动降级单栏
 const TWO_COLUMN_MIN_WIDTH: f32 = 620.0;
 /// 纹理缓存允许的总字节数（约 64 MB）
 const IMG_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 /// 纹理缓存允许的最大张数
-const IMG_MAX_TEX: usize = 48;
+///
+/// 论坛类 EPUB 一页可能带几十个帖内小头像，上限过小（旧值 48）会让
+/// 「淘汰 → 补图 → 再淘汰」在同一页内反复发生：画面上一部分小图不停地在
+/// 「灰块 / 原图」之间切换，观感就是小图片抖动、有的地方出现有的地方不出现。
+/// 这里放宽到 192 张，真正的内存闸门仍然是上面的字节预算。
+const IMG_MAX_TEX: usize = 192;
 
 /// 进程启动时刻（用于 `EPUBRUST_BENCH=1` 时的计时日志）
 pub fn bench_t0() -> std::time::Instant {
@@ -84,6 +92,15 @@ pub struct ReaderApp {
     loading: Option<Loading>,
     /// 需要定位到的段落（排版完成后生效，usize::MAX 表示本章最后一页）
     pending_block: Option<usize>,
+    /// 下一次排版请求从本章第几块开始（分片排版，0 表示章首）。
+    ///
+    /// 超大单章一次排完整章要按分钟计，UI 只能干等并最终 12 秒超时。改为按
+    /// `bg::CHUNK_BLOCKS` 分片：首片排完即可显示，翻到片末再续排下一片。
+    chunk_from: usize,
+    /// 在途排版任务是否为「续排分片」——结果要接到已有页后面而不是替换
+    inflight_append: bool,
+    /// 请求续排下一片（翻到片末时置位，由 `ensure_doc` 在下一帧发起任务）
+    want_chunk: bool,
     pending_open: Option<PathBuf>,
     toast: Option<Toast>,
     pub status: Option<String>,
@@ -105,6 +122,56 @@ pub struct ReaderApp {
     now: f64,
     /// 已绘制帧数（仅用于计时日志）
     frames: u64,
+    /// 上一帧目录窗口的屏幕矩形。
+    ///
+    /// 滚轮处理发生在 UI 绘制之前，无法直接知道指针是否落在目录窗口内，
+    /// 因此这里记下上一帧的窗口矩形：指针在其内部时把滚轮完全让给目录的
+    /// `ScrollArea`，正文不再跟着翻页（目录内滚动不带动 EPUB 正文）。
+    toc_rect: Option<Rect>,
+    /// 上一帧左上角菜单栏（工具栏）的屏幕矩形：指针停在其上时保持显示，不会闪掉。
+    toolbar_rect: Option<Rect>,
+    /// 上一帧全部浮动面板（搜索 / 样式 / 快捷键与说明 / 最近打开）的屏幕矩形。
+    ///
+    /// 与 `toc_rect` 同一套思路：滚轮与正文命中都发生在面板绘制之前，只能依据
+    /// 上一帧记录的矩形判断指针是否落在面板内。落在任意面板内时滚轮只滚该面板
+    /// 自己的 `ScrollArea`，正文不跟着翻页（例如「快捷键与说明」窗口内滚动时
+    /// 书籍主界面必须保持不动）。
+    float_rects: Vec<Rect>,
+    /// 正文文字选择状态（鼠标拖选 / Ctrl+C 复制）
+    sel: Option<Selection>,
+    /// 后台「复制图片」任务的结果槽；非空时每帧取一次并弹提示
+    clip_job: Option<Arc<std::sync::Mutex<Option<String>>>>,
+}
+
+/// 选择端点：文本片段下标 + 片段内字符下标
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SelPoint {
+    seg: usize,
+    ci: usize,
+}
+
+/// 一次正文选择（仅在同一页同一栏内有效，跨栏拖动会被夹到本栏边界）
+#[derive(Clone, Copy, Debug)]
+struct Selection {
+    page: usize,
+    col: usize,
+    anchor: SelPoint,
+    focus: SelPoint,
+}
+
+impl Selection {
+    /// 按文档顺序返回 (起, 止)
+    fn ordered(&self) -> (SelPoint, SelPoint) {
+        if (self.anchor.seg, self.anchor.ci) <= (self.focus.seg, self.focus.ci) {
+            (self.anchor, self.focus)
+        } else {
+            (self.focus, self.anchor)
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.anchor == self.focus
+    }
 }
 
 /// 加载状态：只在后台任务进行中短暂存在
@@ -158,6 +225,9 @@ struct ImageStore {
     bytes: u64,
     /// 逻辑时钟，用于 LRU
     clock: u64,
+    /// 当前正在显示的图片集合（整章 segs 引用到的图片）：
+    /// 淘汰时最后考虑它们，避免「补图 → 立刻被淘汰 → 再补图」的同页循环。
+    pinned: std::collections::HashSet<String>,
 }
 
 struct TexEntry {
@@ -186,6 +256,22 @@ impl ImageStore {
         }
     }
 
+    /// 重建「当前显示中」的保护集。
+    ///
+    /// 即「本章所有 seg 引用到的图片路径（含行内头像）」。这些图在淘汰时被排到最后，
+    /// 保证一页里的图片不会因为数量上限在「已显示 ↔ 已淘汰」之间来回摆动——
+    /// 那是用户看到的小图片抖动 / 有的地方出现有的地方不出现的直接来源。
+    fn protect(&mut self, keys: Vec<String>) {
+        self.pinned = keys.into_iter().collect();
+    }
+
+    /// 追加保护项（翻页命中排版缓存时用，只补当前页，不动整章集合之外的已有项）
+    fn protect_add(&mut self, keys: &[String]) {
+        for k in keys {
+            self.pinned.insert(k.clone());
+        }
+    }
+
     /// 放入一张纹理并按上限淘汰
     fn insert(&mut self, ctx: &Context, key: String, tex: Option<egui::TextureHandle>, bytes: u64) {
         self.clock += 1;
@@ -208,18 +294,78 @@ impl ImageStore {
 
     fn evict(&mut self, ctx: &Context) {
         while self.tex.len() > IMG_MAX_TEX || self.bytes > IMG_BUDGET_BYTES {
-            let victim = self
-                .tex
-                .iter()
-                .min_by_key(|(_, e)| e.used)
-                .map(|(k, _)| k.clone());
-            let Some(key) = victim else { break };
+            // 先淘汰「当前没在显示」的最久未用项；整张缓存都在显示时退化为纯 LRU，
+            // 保证循环一定能终止（不会因为全部被保护而卡死）。
+            let mut keys: Vec<String> = Vec::with_capacity(self.tex.len());
+            let mut cand: Vec<(u64, bool)> = Vec::with_capacity(self.tex.len());
+            for (k, e) in self.tex.iter() {
+                keys.push(k.clone());
+                cand.push((e.used, self.pinned.contains(k)));
+            }
+            let Some(i) = evict_victim(&cand) else { break };
+            let key = keys.swap_remove(i);
             if let Some(e) = self.tex.remove(&key) {
                 self.bytes = self.bytes.saturating_sub(e.bytes);
                 free_texture(ctx, e.tex);
             }
         }
     }
+}
+
+/// 在纹理缓存里挑一个淘汰对象。
+///
+/// `entries` 每项为（最近使用时刻, 是否正在显示）。优先淘汰「没在显示」的最久未用项；
+/// 当整张缓存都在显示时退回纯 LRU，保证淘汰循环一定能推进。
+/// 抽成纯函数便于自检直接断言优先级，不需要真实的 GPU 纹理。
+pub fn evict_victim(entries: &[(u64, bool)]) -> Option<usize> {
+    entries
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, pinned))| !*pinned)
+        .min_by_key(|(_, (used, _))| *used)
+        .map(|(i, _)| i)
+        .or_else(|| {
+            entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (used, _))| *used)
+                .map(|(i, _)| i)
+        })
+}
+
+/// 某一页（含并列栏）里被引用的全部图片路径：块级插图 + 行内小图（原书论坛头像）。
+///
+/// 翻页命中排版缓存时没有新的排版结果回传，如果保护集不跟着当前页刷新，新页上的
+/// 小图就可能在后续解码插入纹理时被当成「最久未用」淘汰掉，接着又触发静默补图与
+/// 重排，用户看到的就是小图闪烁 / 同一位置有时出现有时不出现。抽成纯函数便于自检。
+pub fn page_image_paths(doc: &crate::pagination::Doc, page: usize, cols: usize) -> Vec<String> {
+    // 固定版式：整章就是一页，图片全挂在这张页面上（背景图也在其中）
+    if let Some(fx) = &doc.fixed {
+        return fx.image_paths();
+    }
+    let cols = cols.max(1);
+    let mut out: Vec<String> = Vec::new();
+    for c in 0..cols {
+        let idx = page * cols + c;
+        let Some(p) = doc.pages.get(idx) else { continue };
+        let mut i = p.seg_start;
+        while i < doc.segs.len() {
+            let seg = &doc.segs[i];
+            if seg.y >= p.y1 - 0.01 {
+                break;
+            }
+            if let crate::pagination::SegKind::Image { path, .. } = &seg.kind {
+                out.push(path.clone());
+            }
+            if let Some(lead) = &seg.lead {
+                out.push(lead.path.clone());
+            }
+            i += 1;
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// 显式释放 GPU 纹理，避免只 drop 句柄时显存/内存滞留
@@ -266,6 +412,61 @@ struct Inflight {
     seq: u64,
     /// 提交时刻：后台任务若 panic / 丢结果，靠它超时兜底，避免永久停在加载页
     since: std::time::Instant,
+}
+
+/// 滚轮是否应该被目录窗口吃掉：
+/// 指针落在上一帧记录的目录窗口矩形内时，滚轮只滚目录条目、不带动正文翻页。
+/// 抽成纯函数便于自检直接断言四种组合（目录内 / 正文区 / 无指针 / 目录未打开）。
+pub fn wheel_in_toc(ptr: Option<Pos2>, toc: Option<Rect>) -> bool {
+    match (ptr, toc) {
+        (Some(p), Some(r)) => r.contains(p),
+        _ => false,
+    }
+}
+
+/// 滚轮是否应该被某个浮动面板吃掉（搜索 / 样式 / 快捷键与说明 / 最近打开）。
+///
+/// 指针落在上一帧记录的任一浮动面板矩形内时，滚轮只滚该面板内部的
+/// `ScrollArea`，正文不跟着翻页。抽成纯函数便于自检直接断言
+/// 「面板内 / 面板外 / 无指针 / 没有面板」四种组合。
+pub fn wheel_in_panels(ptr: Option<Pos2>, rects: &[Rect]) -> bool {
+    match ptr {
+        Some(p) => rects.iter().any(|r| r.contains(p)),
+        None => false,
+    }
+}
+
+/// 左上角菜单栏是否显示：鼠标靠近时显示、远离时隐藏。
+///
+/// 判定顺序：
+/// 1. 没打开书 / 处于沉浸模式 → 永不显示；
+/// 2. 有面板打开（帮助、搜索）→ 显示，避免用户找不到工具栏；
+/// 3. 指针落在顶部热区（`TOP_BAR_H + TOOLBAR_REVEAL_PAD` 的横带）→ 显示；
+/// 4. 指针停在上一帧工具栏矩形内 → 显示（防止指针停在按钮上时因半像素误差闪掉）。
+///
+/// 抽成纯函数便于自检直接断言各种指针位置，不依赖真实窗口。
+pub fn toolbar_visible(
+    has_book: bool,
+    immersive: bool,
+    ptr: Option<Pos2>,
+    toolbar_rect: Option<Rect>,
+    panel_open: bool,
+) -> bool {
+    if !has_book || immersive {
+        return false;
+    }
+    if panel_open {
+        return true;
+    }
+    let near_top = match ptr {
+        Some(p) => p.y <= TOP_BAR_H + TOOLBAR_REVEAL_PAD,
+        None => false,
+    };
+    let over_bar = match (ptr, toolbar_rect) {
+        (Some(p), Some(r)) => r.contains(p),
+        _ => false,
+    };
+    near_top || over_bar
 }
 
 /// 从拖放路径里挑出可打开的 EPUB：
@@ -403,6 +604,9 @@ impl ReaderApp {
             img_failed: HashSet::new(),
             loading: None,
             pending_block: None,
+            chunk_from: 0,
+            inflight_append: false,
+            want_chunk: false,
             pending_open: initial,
             toast: None,
             status: None,
@@ -421,6 +625,11 @@ impl ReaderApp {
             last_wheel: 0.0,
             now: 0.0,
             frames: 0,
+            toc_rect: None,
+            toolbar_rect: None,
+            float_rects: Vec::new(),
+            sel: None,
+            clip_job: None,
         };
         bench_log("app constructed (settings + fonts ready)");
         app
@@ -440,11 +649,14 @@ impl ReaderApp {
 
         // 先取回后台线程的结果（打开 / 排版 / 图片解码）
         self.pump(&ctx);
+        // 再取回「复制图片」后台任务的结果（写入剪贴板可能耗时）
+        self.poll_clip_job();
 
         if let Some(path) = self.pending_open.take() {
             self.open_path(&ctx, &path);
         }
         self.handle_dropped(&ctx);
+        self.apply_seek(&ctx);
 
         // 用户活动检测（用于工具栏自动隐藏）
         let active = ctx.input(|i| !i.events.is_empty() || i.pointer.delta() != Vec2::ZERO);
@@ -508,6 +720,9 @@ impl ReaderApp {
         self.settings.window = Some([full.width(), full.height()]);
 
         self.draw_progress_line(ui, theme, full);
+        // 正文已经用完上一帧的面板矩形（选择命中过滤），此处再重建本帧清单：
+        // 各浮动面板绘制时把自己的窗口矩形登记进来，供下一帧的滚轮 / 命中判定使用。
+        self.float_rects.clear();
         self.draw_toolbar(&ctx, theme, now);
         self.draw_status(&ctx, theme, now);
         self.draw_toc(&ctx, theme);
@@ -665,7 +880,7 @@ impl ReaderApp {
         self.settings.touch_recent(&meta.path, &meta.title);
         self.persist(true);
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
-            "EPUBRust — {}",
+            "Epub Reader — {}",
             meta.title
         )));
         bench_log(&format!(
@@ -701,25 +916,59 @@ impl ReaderApp {
             if let SegKind::Image { path, .. } = &seg.kind {
                 used.push(path.clone());
             }
+            // 段首小图（论坛头像）是独立绘制的 lead，不在 SegKind::Image 里。
+            // 旧实现漏掉它，导致这些头像纹理刚解码就因「本轮未被 touch」被判为
+            // 最久未用而被淘汰，下一帧又补图重排：画面上小图一会儿灰块一会儿原图，
+            // 也就是用户看到的「小图片抖动 / 有的地方出现有的地方不出现」。
+            if let Some(lead) = &seg.lead {
+                used.push(lead.path.clone());
+            }
         }
+        used.sort();
+        used.dedup();
         book.images.touch(&used);
+        book.images.protect(used.clone());
         let page = book.page;
 
         if let Some(note) = res.note {
             self.status = Some(note);
         }
-        let pages = res.doc.pages.len().max(1);
+        // 分片续排：把新一片接在已有页后面，页码与定位保持不变
+        let append = std::mem::take(&mut self.inflight_append);
+        let can_append = append
+            && self
+                .doc
+                .as_ref()
+                .map(|c| {
+                    c.chapter == res.chapter
+                        && c.key == res.key
+                        && c.doc.block_to == res.doc.block_from
+                        && c.doc.fixed.is_none()
+                })
+                .unwrap_or(false);
+        let doc = if can_append {
+            let mut merged = self
+                .doc
+                .take()
+                .map(|c| (*c.doc).clone())
+                .unwrap_or_else(|| (*res.doc).clone());
+            merged.append_range((*res.doc).clone(), res.key.h as f32);
+            Arc::new(merged)
+        } else {
+            res.doc.clone()
+        };
+        let pages = doc.pages.len().max(1);
         let cols = res.key.cols.max(1);
         let target = match self.pending_block.take() {
             Some(b) if b == usize::MAX => pages.saturating_sub(1),
-            Some(b) => res.doc.page_of_block(b),
+            Some(b) => doc.page_of_block(b),
             None => page.min(pages.saturating_sub(1)),
         };
         self.doc = Some(CachedDoc {
             chapter: res.chapter,
             key: res.key,
             chapter_data: res.chapter_data,
-            doc: res.doc,
+            doc,
         });
         self.inflight = None;
         self.loading = None;
@@ -840,6 +1089,16 @@ impl ReaderApp {
         if self.book.is_none() {
             return;
         }
+        // 指针停在目录窗口内时，滚轮完全交给目录自己的 ScrollArea：
+        // 只滚动目录条目，不再带动 EPUB 正文翻页。窗口矩形取上一帧绘制时
+        // 记录的值（滚轮处理早于本帧 UI 绘制），首次打开的那一帧不拦截。
+        // 其它浮动面板（尤其「快捷键与说明」）同理：面板内滚动只滚面板，
+        // 书籍主界面不能跟着翻页。
+        let ptr = ctx.input(|i| i.pointer.hover_pos());
+        if wheel_in_toc(ptr, self.toc_rect) || wheel_in_panels(ptr, &self.float_rects) {
+            self.wheel_accum = 0.0;
+            return;
+        }
         let dy = ctx.input(|i| i.smooth_scroll_delta.y);
         if dy.abs() < 0.5 {
             if now - self.last_wheel > 0.35 {
@@ -855,7 +1114,7 @@ impl ReaderApp {
             let dir = if self.wheel_accum < 0.0 { 1 } else { -1 };
             self.wheel_accum = 0.0;
             self.last_wheel = now;
-            self.page_step(dir);
+            self.page_step(ctx, dir);
         }
     }
 
@@ -897,8 +1156,8 @@ impl ReaderApp {
                     self.persist(false);
                 }
             }
-            Action::NextPage => self.page_step(1),
-            Action::PrevPage => self.page_step(-1),
+            Action::NextPage => self.page_step(ctx, 1),
+            Action::PrevPage => self.page_step(ctx, -1),
             Action::FirstPage => self.goto_chapter(0, 0),
             Action::LastPage => {
                 let last = self
@@ -1079,6 +1338,59 @@ impl ReaderApp {
             style: self.settings.style.fingerprint(),
         };
 
+        // 翻到片末要求续排：把本章下一片静默接到已有页后面
+        if self.want_chunk {
+            self.want_chunk = false;
+            if let Some(c) = self.doc.as_ref().filter(|c| {
+                c.chapter == chapter_idx && c.key == key && c.doc.has_more() && c.doc.fixed.is_none()
+            }) {
+                let from = c.doc.block_to;
+                let same_job = self
+                    .inflight
+                    .map(|f| f.chapter == chapter_idx && f.key == key)
+                    .unwrap_or(false);
+                if !same_job {
+                    self.submit_layout(
+                        ctx, chapter_idx, key, style, col_w, col_h, &[], true, from, 0, true,
+                    );
+                    return DocState::Ready(self.doc.as_ref().map(|c| c.doc.clone()).unwrap());
+                }
+            }
+        }
+
+        // 定位目标还没排到（分片排版只排到 block_to）：以目标块所在分片起点重排。
+        // 目录 / 搜索结果 / 上次阅读位置都可能落在未排区间，直接复用旧分片会
+        // 定位到一个错误的页码。
+        let need_chunk = match self.pending_block {
+            Some(b) if b != usize::MAX => self
+                .doc
+                .as_ref()
+                .filter(|c| c.chapter == chapter_idx && c.key == key)
+                .map(|c| b >= c.doc.block_to && c.doc.has_more())
+                .unwrap_or(false),
+            _ => false,
+        };
+        if need_chunk {
+            let b = self.pending_block.take().unwrap_or(0);
+            self.chunk_from = b - b % crate::bg::CHUNK_BLOCKS;
+            self.doc = None;
+            self.inflight = None;
+            self.submit_layout(
+                ctx,
+                chapter_idx,
+                key,
+                style,
+                col_w,
+                col_h,
+                &[],
+                false,
+                self.chunk_from,
+                0,
+                false,
+            );
+            return DocState::Loading;
+        }
+
         // 已命中缓存：先应用定位请求；纹理若被淘汰则后台补齐后继续用当前排版绘制
         let cached_doc = self
             .doc
@@ -1086,6 +1398,8 @@ impl ReaderApp {
             .filter(|c| c.chapter == chapter_idx)
             .map(|c| (c.key, c.doc.clone()));
         if let Some((ckey, doc)) = cached_doc {
+            // 用现成缓存，不再需要预置的分片起点
+            self.chunk_from = 0;
             let pages = doc.pages.len().max(1);
             let block = self.pending_block.take();
             let target = block.map(|b| {
@@ -1099,6 +1413,14 @@ impl ReaderApp {
                 self.set_page(t, key.cols, pages);
             }
             if ckey == key {
+                // 翻页 / 切成双栏都命中缓存，没有新的排版结果回传：这里必须把纹理保护集
+                // 跟着当前页刷新，否则本页的小图在后续解码插入纹理时可能被当成最久未用
+                // 淘汰，接着又补图重排，肉眼就是小图闪烁或某处图一下有一阵没。
+                let page = self.book.as_ref().map(|b| b.page).unwrap_or(0);
+                let pins = page_image_paths(&doc, page, key.cols);
+                if let Some(b) = self.book.as_mut() {
+                    b.images.protect_add(&pins);
+                }
                 let same_job = self
                     .inflight
                     .map(|f| f.chapter == chapter_idx && f.key == key)
@@ -1132,7 +1454,9 @@ impl ReaderApp {
             }
         }
 
-        self.submit_layout(ctx, chapter_idx, key, style, col_w, col_h, &[], false);
+        // 首次排版：从 chunk_from 开始排一片（跳转/续排会预先设好起点）
+        let from = std::mem::take(&mut self.chunk_from);
+        self.submit_layout(ctx, chapter_idx, key, style, col_w, col_h, &[], false, from, 0, false);
         DocState::Loading
     }
 
@@ -1162,7 +1486,19 @@ impl ReaderApp {
             return;
         }
         // 补图是「静默重排」：不显示加载页，避免每帧闪一次加载态
-        self.submit_layout(ctx, chapter_idx, key, style, col_w, col_h, &missing, true);
+        self.submit_layout(
+            ctx,
+            chapter_idx,
+            key,
+            style,
+            col_w,
+            col_h,
+            &missing,
+            true,
+            doc.block_from,
+            doc.block_to,
+            false,
+        );
     }
 
     /// 提交后台排版任务（章节解析 + 图片解码 + 分页全部在后台线程完成）
@@ -1177,6 +1513,9 @@ impl ReaderApp {
         col_h: f32,
         only: &[String],
         quiet: bool,
+        block_from: usize,
+        block_end: usize,
+        append: bool,
     ) {
         let (have, colors) = match self.book.as_ref() {
             Some(b) => (b.images.keys(), theme::by_index(self.settings.theme).colors()),
@@ -1195,6 +1534,8 @@ impl ReaderApp {
             ppp: ctx.pixels_per_point(),
             have,
             only: only.to_vec(),
+            block_from,
+            block_end,
         });
         self.inflight = Some(Inflight {
             chapter: chapter_idx,
@@ -1202,17 +1543,36 @@ impl ReaderApp {
             seq: self.layout_seq,
             since: std::time::Instant::now(),
         });
+        self.inflight_append = append;
         if quiet {
-            // 静默补图：不挂加载页，靠一次性延时重绘去收结果。
+            // 静默补图 / 静默续排：不挂加载页，靠一次性延时重绘去收结果。
             // 绝不能每帧 request_repaint —— 那会让事件循环连轴转，
             // 表现为连续翻页后窗口失去响应。
             ctx.request_repaint_after(std::time::Duration::from_millis(140));
         } else {
             self.loading = Some(Loading {
-                label: format!("正在排版第 {} 章…", chapter_idx + 1),
+                label: if block_from == 0 {
+                    format!("正在排版第 {} 章…", chapter_idx + 1)
+                } else {
+                    format!("正在续排第 {} 章…", chapter_idx + 1)
+                },
             });
             ctx.request_repaint();
         }
+    }
+
+    /// 本章是否还有未排完的分片
+    fn has_more_chunk(&self) -> bool {
+        self.doc.as_ref().map(|c| c.doc.has_more()).unwrap_or(false)
+    }
+
+    /// 请求续排下一片（真正的提交在下一帧 `ensure_doc` 里，那里才有版面几何）
+    fn request_chunk(&mut self, ctx: &Context) {
+        if self.inflight.is_some() {
+            return;
+        }
+        self.want_chunk = true;
+        ctx.request_repaint();
     }
 
     /// 设置页码：裁剪到合法起点并按栏对齐（末屏允许不满一栏，保证能一路翻到最后一页）
@@ -1225,7 +1585,7 @@ impl ReaderApp {
 
     // ---------------------------------------------------------------- 导航
 
-    fn page_step(&mut self, dir: i32) {
+    fn page_step(&mut self, ctx: &Context, dir: i32) {
         let Some(cache) = &self.doc else { return };
         let pages = cache.doc.pages.len().max(1);
         let step = cache.key.cols.max(1);
@@ -1249,6 +1609,11 @@ impl ReaderApp {
             return;
         }
         if page >= last {
+            // 本章还有没排到的分片：先续排下一片，别急着跳到下一章
+            if self.has_more_chunk() {
+                self.request_chunk(ctx);
+                return;
+            }
             match self.readable_neighbour(cur_chapter, 1) {
                 Some(next) => self.goto_chapter(next, 0),
                 None => {
@@ -1281,6 +1646,9 @@ impl ReaderApp {
     }
 
     fn goto_chapter(&mut self, chapter: usize, block: usize) {
+        self.chunk_from = 0;
+        self.want_chunk = false;
+        self.inflight_append = false;
         let Some(book) = self.book.as_mut() else { return };
         let chapter = chapter.min(book.spine_len.saturating_sub(1));
         book.chapter = chapter;
@@ -1289,6 +1657,44 @@ impl ReaderApp {
         self.pending_block = Some(block);
         self.save_position();
         self.persist(false);
+    }
+
+    /// 验收辅助跳章：`EPUBRUST_CHAPTER=<n>` 在书打开后跳到第 n 章（从 0 计）。
+    ///
+    /// 整页图文书的还原效果只能靠截图核对，而按键驱动翻页在自动化脚本里
+    /// 常因窗口焦点问题送不进去。这个开关让截图脚本能直接落到指定页，
+    /// 只跳一次，跳完即失效，不影响正常阅读交互。
+    fn apply_seek(&mut self, ctx: &Context) {
+        static PENDING: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if DONE.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let target = *PENDING.get_or_init(|| {
+            std::env::var("EPUBRUST_CHAPTER")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+        });
+        let Some(idx) = target else {
+            DONE.store(true, std::sync::atomic::Ordering::Relaxed);
+            return;
+        };
+        // 等后台把书打开、首章排版完成再跳，否则会被打开流程覆盖
+        if self.book.is_none() || self.loading.is_some() || self.doc.is_none() {
+            ctx.request_repaint();
+            return;
+        }
+        DONE.store(true, std::sync::atomic::Ordering::Relaxed);
+        // 不走 goto_chapter：那条路会把阅读位置写盘，验收脚本跑一次就会改掉
+        // 用户真实的「上次读到哪」。这里只改内存里的当前章并丢弃旧排版。
+        if let Some(b) = self.book.as_mut() {
+            let last = b.spine_len.saturating_sub(1);
+            b.chapter = idx.min(last);
+            b.page = 0;
+        }
+        self.doc = None;
+        self.pending_block = None;
+        ctx.request_repaint();
     }
 
     fn save_position(&mut self) {
@@ -1334,6 +1740,22 @@ impl ReaderApp {
 
     // ---------------------------------------------------------------- 绘制：正文
 
+    /// 几何诊断开关：设置环境变量 `EPUBRUST_DEBUG_GEO=1` 后，绘制层遇到非法 /
+    /// 超限的盒矩形、行内图像尺寸、圆环半径时会向 stderr 打印一行 `[geo] ...`，
+    /// 便于在不改变界面的前提下定位「线条变斜线」这类几何异常的真实来源。
+    fn debug_geo() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("EPUBRUST_DEBUG_GEO").map(|v| v == "1").unwrap_or(false))
+    }
+
+    /// 选择命中诊断开关：`EPUBRUST_DEBUG_SEL=1` 时把每次按下 / 右键的指针坐标、
+    /// 版心矩形与命中结果追加到 `%APPDATA%\EPUBRust\sel_debug.log`。
+    /// GUI 子系统没有 stderr，诊断只能落盘。
+    fn debug_sel() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("EPUBRUST_DEBUG_SEL").map(|v| v == "1").unwrap_or(false))
+    }
+
     /// 单个文本片段的落墨区域（只在本片段高度内绘制）。
     ///
     /// 排版层有两条路径会在同一页产生多个 `SegKind::Text` 片段：
@@ -1357,10 +1779,348 @@ impl ReaderApp {
     /// 「完整落在片段高度内的最后一行行底」，以它作为裁剪下沿。
     pub(crate) fn text_seg_clip(x: f32, y: f32, w: f32, h: f32, galley: &egui::text::Galley) -> egui::Rect {
         let clip_h = pagination::seg_row_bottom(galley, h);
+        // 横向不能以绘制原点 `x` 当左沿：epaint 的 `halign_and_justify_row` 会把
+        // 字形平移到「以 0 为基准」——Center → [-w/2, +w/2]，Right → [-w, 0]。
+        // 因此居中/右对齐片段的 `galley.rect.min.x` 为负值，字形左半（居中）
+        // 或整行（右对齐）都落在 `[x, x + w]` 之外。旧实现按 `x` 起算裁剪框，
+        // 于是「原书样式下居中标题左侧缺字/缺半个字」——自检统计的是
+        // `row.rect()` 与 `seg.align_dx` 的真实字形范围，看不到这条裁剪路径，
+        // 才一直漏检。这里按 galley 的真实外框取横向范围，再各留 1px 抗锯齿余量。
+        let gx0 = x + galley.rect.min.x.min(0.0);
+        let gx1 = x + w.max(galley.rect.width().max(1.0));
         egui::Rect::from_min_max(
-            egui::Pos2::new(x - 1.0, y - 1.5),
-            egui::Pos2::new(x + w.max(1.0) + 1.0, y + clip_h.max(1.0) + 1.5),
+            egui::Pos2::new(gx0 - 1.0, y - 1.5),
+            egui::Pos2::new(gx1 + 1.0, y + clip_h.max(1.0) + 1.5),
         )
+    }
+
+    /// 命中测试：把屏幕坐标换算成「页 / 栏 / 文本片段 / 字符下标」。
+    ///
+    /// 只用排版层已经算好的东西（片段坐标、galley 行框），不做二次排版，
+    /// 因此不会因为字号、行距、双栏等参数变化而与实际渲染错位。
+    fn hit_text(
+        doc: &Doc,
+        page0: usize,
+        cols: usize,
+        style: &TextStyle,
+        col_w: f32,
+        usable: Rect,
+        pos: Pos2,
+    ) -> Option<(usize, usize, SelPoint)> {
+        for c in 0..cols {
+            let idx = page0 + c;
+            if idx >= doc.pages.len() {
+                break;
+            }
+            let page = doc.pages[idx];
+            let x0 = usable.left() + c as f32 * (col_w + style.column_gap);
+            if pos.x < x0 - 1.0 || pos.x > x0 + col_w + 1.0 {
+                continue;
+            }
+            let text_x = x0 + doc.margin_left;
+            let mut i = page.seg_start;
+            while i < doc.segs.len() {
+                let seg = &doc.segs[i];
+                if seg.y >= page.y1 - 0.01 {
+                    break;
+                }
+                if let SegKind::Text { galley, .. } = &seg.kind {
+                    let y = usable.top() + (seg.y - page.y0);
+                    let x = text_x + seg.indent + seg.align_dx;
+                    let w = galley.size().x.max(1.0);
+                    // 纵向只认落在本片段可见行内的点，横向按 galley 真实外框
+                    if pos.y >= y - 1.0 && pos.y <= y + seg.height + 1.0 && pos.x >= x - 1.0 && pos.x <= x + w + 1.0
+                    {
+                        let cur = galley.cursor_from_pos(pos - Pos2::new(x, y));
+                        let ci = cur.index.0.min(galley.text().chars().count());
+                        return Some((idx, c, SelPoint { seg: i, ci }));
+                    }
+                }
+                i += 1;
+            }
+        }
+        None
+    }
+
+    /// 计算 [from, to) 字符区间在屏幕上的高亮矩形（按行切分）。
+    ///
+    /// 只输出完整落在片段可见高度 `max_bottom` 内的行，避免高亮溢出到下一页。
+    fn sel_row_rects(
+        galley: &egui::text::Galley,
+        origin: Pos2,
+        from: usize,
+        to: usize,
+        max_bottom: f32,
+    ) -> Vec<Rect> {
+        let mut out: Vec<Rect> = Vec::new();
+        let mut ci = 0usize;
+        for pr in galley.rows.iter() {
+            if pr.pos.y > max_bottom - 0.25 {
+                break;
+            }
+            let glyphs = &pr.row.glyphs;
+            let n = glyphs.len();
+            let a = from.max(ci);
+            let b = to.min(ci + n);
+            if a < b && n > 0 {
+                let g0 = &glyphs[a - ci];
+                let g1 = &glyphs[b - ci - 1];
+                let x0 = origin.x + g0.pos.x;
+                let x1 = origin.x + g1.pos.x + g1.advance_width;
+                let y0 = origin.y + pr.pos.y;
+                let h = pr.row.size.y.max(g0.line_height).max(1.0);
+                if x1 > x0 && x0.is_finite() && x1.is_finite() {
+                    out.push(Rect::from_min_max(
+                        Pos2::new(x0, y0),
+                        Pos2::new(x1, y0 + h),
+                    ));
+                }
+            }
+            ci += n + 1; // +1：行尾换行符也占一个字符
+        }
+        out
+    }
+
+    /// 把一个片段 [from, to) 字符区间拼成纯文本（跨片段时按段落补换行）。
+    fn seg_slice_text(seg: &pagination::Seg, from: usize, to: usize) -> Option<String> {
+        let SegKind::Text { galley, .. } = &seg.kind else {
+            return None;
+        };
+        let text = galley.text();
+        let chars = text.chars().count();
+        let from = from.min(chars);
+        let to = to.min(chars);
+        if to <= from {
+            return None;
+        }
+        let bf = char_to_byte(text, from)?;
+        let bt = char_to_byte(text, to).unwrap_or(text.len());
+        let slice = text.get(bf..bt.min(text.len()))?;
+        if slice.trim().is_empty() {
+            None
+        } else {
+            Some(slice.to_string())
+        }
+    }
+
+    /// 取选区对应的纯文本：同段落连续拼接，跨段落换行。
+    fn selection_text(doc: &Doc, sel: &Selection) -> String {
+        let (a, b) = sel.ordered();
+        let mut out = String::new();
+        let mut last_block: Option<usize> = None;
+        let end_seg = b.seg.min(doc.segs.len().saturating_sub(1));
+        for i in a.seg..=end_seg {
+            let seg = &doc.segs[i];
+            let chars = match &seg.kind {
+                SegKind::Text { galley, .. } => galley.text().chars().count(),
+                _ => continue,
+            };
+            let from = if i == a.seg { a.ci } else { 0 };
+            let to = if i == b.seg { b.ci } else { chars };
+            if let Some(piece) = Self::seg_slice_text(seg, from, to) {
+                if let Some(prev) = last_block
+                    && prev != seg.block
+                    && !out.is_empty()
+                {
+                    out.push('\n');
+                }
+                out.push_str(&piece);
+                last_block = Some(seg.block);
+            }
+        }
+        out
+    }
+
+    /// 取一个片段的完整可见文字（右键未拖选时「复制这一段」用）。
+    fn seg_full_text(doc: &Doc, seg_index: usize) -> Option<String> {
+        let seg = doc.segs.get(seg_index)?;
+        let chars = match &seg.kind {
+            SegKind::Text { galley, .. } => galley.text().chars().count(),
+            _ => return None,
+        };
+        Self::seg_slice_text(seg, 0, chars)
+    }
+
+    /// 复制选区（或退化为整段）到系统剪贴板，并给出提示。
+    fn copy_selection(&mut self, doc: &Doc) -> bool {
+        let mut text = String::new();
+        match self.sel {
+            Some(sel) if !sel.is_empty() => text = Self::selection_text(doc, &sel),
+            // 只点了一下没拖：复制光标所在那一段
+            Some(sel) => text = Self::seg_full_text(doc, sel.anchor.seg).unwrap_or_default(),
+            None => text.clear(),
+        }
+        if text.trim().is_empty() {
+            self.toast_err("请先在正文里按住左键拖动选中文字");
+            return false;
+        }
+        let chars = text.chars().count();
+        if crate::clipboard::set_text(&text) {
+            self.toast_ok(format!("已复制 {chars} 个字"));
+            true
+        } else {
+            self.toast_err("复制失败：系统剪贴板不可用");
+            false
+        }
+    }
+
+    /// 复制正文图片：按原始分辨率写入剪贴板（不受界面缩放/裁剪影响）。
+    ///
+    /// 解码与写剪贴板放到后台线程：100MB 级 EPUB 重新打开 + 大图解码
+    /// 若放在 UI 线程会明显卡顿；结果通过 `clip_job` 回传，下一帧弹提示。
+    fn copy_image(&mut self, ctx: &Context, src: &str) {
+        let Some(book) = self.book.as_ref() else {
+            return;
+        };
+        let epub_path = book.path.clone();
+        let ctx2 = ctx.clone();
+        let src2 = src.to_string();
+        let slot: Arc<std::sync::Mutex<Option<String>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let slot2 = slot.clone();
+        std::thread::spawn(move || {
+            let msg = match crate::epub::Epub::open(Path::new(&epub_path)) {
+                Ok(mut ep) => match ep.read_file(&src2) {
+                    Some(bytes) => match image::load_from_memory(&bytes) {
+                        Ok(img) => {
+                            let rgba = img.to_rgba8();
+                            let (w, h) = (rgba.width(), rgba.height());
+                            if crate::clipboard::set_image_rgba(w, h, rgba.as_raw()) {
+                                format!("已复制图片（{w}×{h}）")
+                            } else {
+                                "复制图片失败：系统剪贴板不可用".to_string()
+                            }
+                        }
+                        Err(e) => format!("图片解码失败：{e}"),
+                    },
+                    None => "读取图片失败（文件可能已移动）".to_string(),
+                },
+                Err(_) => "打开 EPUB 失败（文件可能已移动）".to_string(),
+            };
+            if let Ok(mut guard) = slot2.lock() {
+                *guard = Some(msg);
+            }
+            ctx2.request_repaint();
+        });
+        self.clip_job = Some(slot);
+    }
+
+    /// 取回后台复制任务的结果（在 `frame` 里每帧调用一次）。
+    fn poll_clip_job(&mut self) {
+        let Some(slot) = self.clip_job.as_ref() else {
+            return;
+        };
+        let msg = slot.lock().ok().and_then(|mut g| g.take());
+        if let Some(msg) = msg {
+            self.clip_job = None;
+            if msg.contains("失败") {
+                self.toast_err(msg);
+            } else {
+                self.toast_ok(msg);
+            }
+        }
+    }
+
+    /// 固定版式整页绘制：整页等比缩放进当前列，再按页面坐标系逐项还原。
+    ///
+    /// 关键点：
+    /// - 缩放取「宽、高两个比例的更小值」，整页完整可见，不裁切也不横向溢出；
+    /// - 页面在列内水平居中、上下留白均分；
+    /// - 先铺底色与整页插图，再画文字，文字必然压在插图上（这正是原书的样子）；
+    /// - 文字不换行：固定版式里每段文字的位置都是算死的，一换行整页就错位；
+    /// - 旋转角交给 `TextShape.angle`，弯曲的图注不会被摆平。
+    fn draw_fixed_page(
+        &self,
+        ui: &egui::Ui,
+        painter: &egui::Painter,
+        fx: &crate::fixed::FixedPage,
+        origin: Pos2,
+        col_w: f32,
+        col_h: f32,
+    ) {
+        let pw = fx.safe_width();
+        let ph = fx.safe_height();
+        let ratio = (col_w / pw).min(col_h / ph);
+        if !ratio.is_finite() || ratio <= 0.0 {
+            return;
+        }
+        let dw = (pw * ratio).min(col_w);
+        let dh = (ph * ratio).min(col_h);
+        let px = origin.x + (col_w - dw).max(0.0) * 0.5;
+        let py = origin.y + (col_h - dh).max(0.0) * 0.5;
+        let page = Rect::from_min_size(Pos2::new(px, py), Vec2::new(dw, dh));
+        // 页面底：原书 `body` 常写灰色画布底（那是浏览器里的页面外围），
+        // 真正的内容区 `PageContainer` 是白底。浅色底一律按白纸处理，
+        // 只有深色底（夜读版式）才照搬，否则整本书会糊成一片灰。
+        let paper = match fx.bg {
+            Some(c) if (c.r() as u32 * 3 + c.g() as u32 * 5 + c.b() as u32 * 2) / 10 < 100 => c,
+            _ => Color32::WHITE,
+        };
+        painter.rect_filled(page, egui::CornerRadius::ZERO, paper);
+
+        for it in &fx.items {
+            match it {
+                crate::fixed::FixedItem::Img(img) => {
+                    let r = Rect::from_min_max(
+                        Pos2::new(px + img.rect.min.x * ratio, py + img.rect.min.y * ratio),
+                        Pos2::new(px + img.rect.max.x * ratio, py + img.rect.max.y * ratio),
+                    );
+                    let r = r.intersect(page);
+                    if r.width() < 0.5 || r.height() < 0.5 {
+                        continue;
+                    }
+                    match self.book.as_ref().and_then(|b| b.images.get(&img.path)) {
+                        Some(t) => {
+                            painter.image(
+                                t.id(),
+                                r,
+                                Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                        }
+                        // 纹理未就绪 / 解码失败：留浅灰占位，用户能看出
+                        // 「这里本该有图」，而不是面对一张白纸。
+                        None => {
+                            painter.rect_filled(r, egui::CornerRadius::ZERO, Color32::from_gray(226));
+                        }
+                    }
+                }
+                crate::fixed::FixedItem::Text(t) => {
+                    if t.text.trim().is_empty() {
+                        continue;
+                    }
+                    let size = (t.font_px * ratio).clamp(2.0, 400.0);
+                    let mut job = egui::text::LayoutJob::default();
+                    job.wrap = egui::text::TextWrapping::no_max_width();
+                    job.break_on_newline = false;
+                    job.append(
+                        &t.text,
+                        0.0,
+                        egui::text::TextFormat {
+                            font_id: pagination::font_id(size, t.bold, false),
+                            color: t.color,
+                            extra_letter_spacing: t.letter_spacing * ratio,
+                            ..Default::default()
+                        },
+                    );
+                    let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
+                    let pos = Pos2::new(px + t.pos.x * ratio, py + t.pos.y * ratio);
+                    if t.angle.abs() > 0.002 {
+                        painter.add(egui::epaint::TextShape {
+                            pos,
+                            galley,
+                            underline: Stroke::NONE,
+                            fallback_color: Color32::PLACEHOLDER,
+                            override_text_color: None,
+                            opacity_factor: 1.0,
+                            angle: t.angle,
+                        });
+                    } else {
+                        painter.galley(pos, galley, Color32::PLACEHOLDER);
+                    }
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1379,6 +2139,158 @@ impl ReaderApp {
         // 本帧命中的链接（1-based，对应 Chapter::links）
         let mut clicked: Option<usize> = None;
         let mut hovered_link = false;
+
+        // ---------------------------------------------------------- 选择 / 复制输入
+        // 一节内只读一次输入快照，避免在绘制循环里反复加锁。
+        let raw_ptr = ui.ctx().input(|i| i.pointer.hover_pos());
+        let pressed = ui.ctx().input(|i| i.pointer.primary_pressed());
+        let down = ui.ctx().input(|i| i.pointer.primary_down());
+        let secondary = ui.ctx().input(|i| i.pointer.secondary_clicked());
+        // 指针落在目录窗口 / 其它浮动面板 / 版心之外时不参与正文命中
+        let ptr = raw_ptr.filter(|p| {
+            usable.expand(1.0).contains(*p)
+                && !self.toc_rect.map(|r| r.contains(*p)).unwrap_or(false)
+                && !wheel_in_panels(Some(*p), &self.float_rects)
+        });
+        let hit = ptr.and_then(|p| Self::hit_text(&doc, page0, cols, style, col_w, usable, p));
+        // 选择命中诊断：EPUBRUST_DEBUG_SEL=1 时把每次点击的坐标与命中结果落盘，
+        // 便于在无人值守的截图脚本里定位「点了却没选中」的坐标错配。
+        if Self::debug_sel() && (pressed || secondary) {
+            use std::io::Write as _;
+            // 未命中时给出「离指针最近的几个文本片段」，用来判断是坐标基准错了
+            // 还是指针恰好落在行间空白。
+            let mut cand = String::new();
+            let mut imgs = String::new();
+            if let Some(p) = ptr
+                && let Some(page) = doc.pages.get(page0)
+            {
+                let text_x = usable.left() + doc.margin_left;
+                let mut best: Vec<(f32, usize, f32, f32, f32)> = Vec::new();
+                let mut i = page.seg_start;
+                while i < doc.segs.len() {
+                    let seg = &doc.segs[i];
+                    if seg.y >= page.y1 - 0.01 {
+                        break;
+                    }
+                    if let SegKind::Image { path, size } = &seg.kind {
+                        let y = usable.top() + (seg.y - page.y0);
+                        let iw = if doc.col_width > 10.0 {
+                            doc.col_width.min(col_w)
+                        } else {
+                            col_w
+                        };
+                        let r = Rect::from_min_size(
+                            Pos2::new(text_x + (iw - size.x).max(0.0) / 2.0, y),
+                            *size,
+                        );
+                        imgs.push_str(&format!(
+                            " | img seg{i} rect=[{:.0},{:.0},{:.0},{:.0}] inside={} src={path}",
+                            r.min.x,
+                            r.min.y,
+                            r.max.x,
+                            r.max.y,
+                            ptr.map(|p| r.contains(p)).unwrap_or(false)
+                        ));
+                    }
+                    if let SegKind::Text { galley, .. } = &seg.kind {
+                        let y = usable.top() + (seg.y - page.y0);
+                        let x = text_x + seg.indent + seg.align_dx;
+                        let w = galley.size().x.max(1.0);
+                        let dy = if p.y < y {
+                            y - p.y
+                        } else if p.y > y + seg.height {
+                            p.y - y - seg.height
+                        } else {
+                            0.0
+                        };
+                        let dx = if p.x < x {
+                            x - p.x
+                        } else if p.x > x + w {
+                            p.x - x - w
+                        } else {
+                            0.0
+                        };
+                        best.push((dy.max(0.0) + dx.max(0.0), i, y, seg.height, w));
+                    }
+                    i += 1;
+                }
+                best.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                for b in best.iter().take(3) {
+                    cand.push_str(&format!(
+                        " | seg{} d={:.1} y={:.1} h={:.1} w={:.1}",
+                        b.1, b.0, b.2, b.3, b.4
+                    ));
+                }
+                cand.push_str(&format!(
+                    " | page{} y0={:.1} y1={:.1} segs={}",
+                    page0,
+                    page.y0,
+                    page.y1,
+                    doc.segs.len()
+                ));
+            }
+            let line = format!(
+                "pressed={pressed} sec={secondary} raw={:?} ptr={:?} usable={:?} cols={cols} col_w={col_w:.1} text_x={:.1} hit={:?}{cand}{imgs}\n",
+                raw_ptr,
+                ptr,
+                usable,
+                usable.left() + doc.margin_left,
+                hit.map(|(p, c, s)| (p, c, s.seg, s.ci))
+            );
+            if let Some(dir) = crate::settings::Settings::config_path().parent() {
+                let _ = std::fs::create_dir_all(dir);
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(dir.join("sel_debug.log"))
+                {
+                    let _ = f.write_all(line.as_bytes());
+                }
+            }
+        }
+        if pressed {
+            match hit {
+                Some((pg, col, pt)) => {
+                    self.sel = Some(Selection {
+                        page: pg,
+                        col,
+                        anchor: pt,
+                        focus: pt,
+                    });
+                }
+                // 点正文空白：取消选择
+                None if ptr.is_some() => self.sel = None,
+                None => {}
+            }
+        } else if down
+            && let Some((pg, col, pt)) = hit
+            && let Some(sel) = self.sel.as_mut()
+            && sel.page == pg
+            && sel.col == col
+        {
+            // 同一栏内继续拖动：只移动焦点，锚点保持不动
+            sel.focus = pt;
+        }
+        // 右键复制：拖选过就复制选区，否则复制光标所在整段
+        if secondary
+            && let Some((pg, col, pt)) = hit
+        {
+            let matched = self
+                .sel
+                .map(|s| s.page == pg && s.col == col)
+                .unwrap_or(false);
+            if !matched {
+                self.sel = Some(Selection {
+                    page: pg,
+                    col,
+                    anchor: pt,
+                    focus: pt,
+                });
+            }
+            self.copy_selection(&doc);
+        }
+        // 指针下的图片（本帧记录）：右键即复制，供用户把插图直接粘进文档
+        let mut hovered_image: Option<String> = None;
 
         for c in 0..cols {
             let idx = page0 + c;
@@ -1431,6 +2343,33 @@ impl ReaderApp {
                 None => theme.fg,
             };
 
+            // ---------- 固定版式整页 ----------
+            // DK 这类图文书的每一页 = 一张整页插图 + 一层绝对定位文字。
+            // 流式排版把两者当独立块串起来画，文字就落到图片下方、后续页也排不开。
+            // 这里改走整页还原：先铺底色/插图，再按页面逻辑坐标压上文字。
+            if let Some(fx) = &doc.fixed {
+                // 固定版式不用双栏：整页本来就该独占一屏，硬套双栏只会让右半边
+                // 空着（用户看到的「右侧整片空白」正是这个原因）。
+                // 裁剪区也要从「单列」放大到「整个版心」，否则整页会被裁到一列宽。
+                let gap = self.settings.column_gap;
+                let full_w = (col_w * cols as f32 + gap * cols.saturating_sub(1) as f32).max(col_w);
+                crate::util::fixed_log(&format!(
+                    "[draw] fixed page={} items={} cols={} col={:.1}x{:.1} usable={:.0},{:.0},{:.0}x{:.0}",
+                    idx,
+                    fx.items.len(),
+                    cols,
+                    full_w,
+                    usable.height(),
+                    usable.min.x,
+                    usable.min.y,
+                    usable.width(),
+                    usable.height()
+                ));
+                let full = painter_all.with_clip_rect(usable.expand(1.0));
+                self.draw_fixed_page(ui, &full, fx, usable.left_top(), full_w, usable.height());
+                continue;
+            }
+
             // ---------- 原书装饰盒 ----------
             // 帖子外框、引用虚线框、标题下分隔线都由排版层按「块 × 页」算成矩形
             // （`Doc::boxes`，已按面积从大到小排好）。旧版从未绘制这些矩形，
@@ -1474,16 +2413,45 @@ impl ReaderApp {
                         // 论坛楼号头像：原书把头像写成 `p > img{float:left}`，
                         // 排版层已把宽度并进首行缩进，绘制层按 Lead 记录的位置画图。
                         if let Some(ld) = &seg.lead {
+                            // ---------- 行内图像几何加固 ----------
+                            // 原书 `img.av{width:1.7em;height:1.7em;border-radius:50%}`。
+                            // 一旦尺寸退化成图片原始像素（样式表缺失 / em 基准异常），
+                            // 圆环半径就会远超视口，`circle_stroke` 只剩其中一小段弧，
+                            // 落到屏幕上就是一条横贯正文的细斜线——正是「本该是一圈的
+                            // 边框变成斜线」的成因。这里把尺寸夹进版心可视范围，尺寸本身
+                            // 非法（NaN / 非正）时降级成零尺寸，后续绘制自然变成空操作。
+                            let mut lsize = ld.size;
+                            let bad = !(lsize.x.is_finite() && lsize.y.is_finite())
+                                || lsize.x <= 0.5
+                                || lsize.y <= 0.5;
+                            if bad {
+                                if Self::debug_geo() {
+                                    eprintln!("[geo] lead {} 尺寸非法 {:?}", ld.path, lsize);
+                                }
+                                lsize = Vec2::ZERO;
+                            } else if lsize.x > col_w + 1.0 || lsize.y > usable.height() * 0.9 {
+                                if Self::debug_geo() {
+                                    eprintln!(
+                                        "[geo] lead {} 尺寸超限 {:?}（版心 {:.0}×{:.0}）",
+                                        ld.path,
+                                        lsize,
+                                        col_w,
+                                        usable.height()
+                                    );
+                                }
+                                lsize.x = lsize.x.min(col_w);
+                                lsize.y = lsize.y.min(usable.height() * 0.5);
+                            }
                             let lr = Rect::from_min_size(
                                 Pos2::new(text_x + ld.dx, y + ld.dy),
-                                ld.size,
+                                lsize,
                             );
                             // 原书 `img.av { width:1.7em; height:1.7em; border:1px solid #000000;
                             // border-radius:50% }`：头像本体是「圆形裁切 + 1px 描边」。
                             // 半径 >= 短边一半即视为圆形（CSS 里 50% 会解析成大于半边的值）。
                             let round = ld
                                 .deco
-                                .map(|d| d.radius_px >= ld.size.x.min(ld.size.y) * 0.45)
+                                .map(|d| d.radius_px >= lsize.x.min(lsize.y) * 0.45)
                                 .unwrap_or(false);
                             let tex = self.book.as_ref().and_then(|b| b.images.get(&ld.path));
                             match tex {
@@ -1533,8 +2501,20 @@ impl ReaderApp {
                             {
                                 let stroke = Stroke::new(e.width.max(1.0), e.color.unwrap_or(theme.fg));
                                 if round {
-                                    let r = lr.width().min(lr.height()) * 0.5 - e.width * 0.5;
-                                    painter.add(egui::Shape::circle_stroke(lr.center(), r, stroke));
+                                    let half = lr.width().min(lr.height()) * 0.5;
+                                    let r = half - e.width * 0.5;
+                                    // 半径必须是有限正数且不超过图形自身短边一半：
+                                    // 半径异常（NaN / 负数 / 远大于图形）时 epaint 的圆
+                                    // 只剩下一段长直弦，屏幕上就是一条斜线，因此直接跳过。
+                                    if r.is_finite() && r >= 0.75 && r <= half + 0.5 && r <= 512.0 {
+                                        painter
+                                            .add(egui::Shape::circle_stroke(lr.center(), r, stroke));
+                                    } else if Self::debug_geo() {
+                                        eprintln!(
+                                            "[geo] 圆环半径异常 r={r} half={half} 跳过描边 {}",
+                                            ld.path
+                                        );
+                                    }
                                 } else {
                                     painter.rect_stroke(
                                         lr,
@@ -1571,6 +2551,38 @@ impl ReaderApp {
                         }
                         // 只在本片段高度内落墨：galley 携带到段落末尾的全部剩余文本，
                         // 整块绘制会与后续片段叠印（详见 text_seg_clip 注释）。
+                        // 选区高亮：铺在文字底下（文字仍按原色落墨，保证可读）
+                        if let Some(sel) = self.sel
+                            && sel.page == idx
+                            && sel.col == c
+                        {
+                            let (a, b) = sel.ordered();
+                            if i >= a.seg && i <= b.seg {
+                                let chars = galley.text().chars().count();
+                                let from = if i == a.seg { a.ci } else { 0 };
+                                let to = if i == b.seg { b.ci.min(chars) } else { chars };
+                                if to > from {
+                                    let clip_h =
+                                        pagination::seg_row_bottom(galley.as_ref(), seg.height);
+                                    // 半透明强调色：深浅底色下都能看出选区又不遮字
+                                    let hl = Color32::from_rgba_unmultiplied(
+                                        theme.selection.r(),
+                                        theme.selection.g(),
+                                        theme.selection.b(),
+                                        92,
+                                    );
+                                    for r in Self::sel_row_rects(
+                                        galley.as_ref(),
+                                        Pos2::new(x, y),
+                                        from,
+                                        to,
+                                        clip_h,
+                                    ) {
+                                        painter.rect_filled(r, egui::CornerRadius::same(1), hl);
+                                    }
+                                }
+                            }
+                        }
                         let gclip = Self::text_seg_clip(x, y, galley.size().x, seg.height, galley);
                         painter
                             .with_clip_rect(gclip)
@@ -1625,6 +2637,11 @@ impl ReaderApp {
                             Pos2::new(text_x + (inner_w - size.x).max(0.0) / 2.0, y),
                             *size,
                         );
+                        // 指针停在图片上：记下路径（右键复制原图），并把光标换成「可复制」
+                        if ptr.map(|p| rect.contains(p)).unwrap_or(false) {
+                            hovered_image = Some(path.clone());
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::Copy);
+                        }
                         let tex = self.book.as_ref().and_then(|b| b.images.get(path));
                         match tex {
                             Some(t) => {
@@ -1666,6 +2683,14 @@ impl ReaderApp {
             }
         }
 
+        // 右键点在插图上：复制原图（原分辨率，粘到 Word/微信/画图都能保持清晰）
+        if secondary
+            && let Some(src) = hovered_image
+        {
+            self.sel = None;
+            self.copy_image(ui.ctx(), &src);
+        }
+
         // 双栏时画一条极淡的分隔线
         if cols >= 2 {
             let gx = usable.left() + col_w + style.column_gap / 2.0;
@@ -1676,6 +2701,21 @@ impl ReaderApp {
                 ],
                 Stroke::new(1.0, theme.border.linear_multiply(0.45)),
             );
+        }
+
+        // Ctrl+C：有选区就复制文字（搜索/样式面板输入框聚焦时不抢键）
+        // 两条通道并行识别：显式修饰键 + egui 的 Event::Copy。
+        // 不同输入法 / 键盘布局下有时只有其中一条能拿到，双通道可以少踩坑。
+        if self.sel.is_some() && !self.show_search && !self.show_style {
+            let copy_key = ui
+                .ctx()
+                .input(|i| i.modifiers.command && i.key_pressed(egui::Key::C));
+            let copy_evt = ui
+                .ctx()
+                .input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)));
+            if copy_key || copy_evt {
+                self.copy_selection(&doc);
+            }
         }
 
         // 链接：内部锚点跳页 / 跨章节内链 / 外部地址交给系统浏览器
@@ -1784,11 +2824,18 @@ impl ReaderApp {
     }
 
     fn draw_toolbar(&mut self, ctx: &Context, theme: Theme, now: f64) {
-        let idle = now - self.last_activity;
-        let visible = self.book.is_some()
-            && !self.settings.immersive
-            && (idle < IDLE_HIDE_SECS || self.show_help || self.show_search);
+        let _ = now;
+        let ptr = ctx.input(|i| i.pointer.hover_pos());
+        // 左上角菜单栏：鼠标靠近时才显示（判定见 `toolbar_visible`）。
+        let visible = toolbar_visible(
+            self.book.is_some(),
+            self.settings.immersive,
+            ptr,
+            self.toolbar_rect,
+            self.show_help || self.show_search,
+        );
         if !visible {
+            self.toolbar_rect = None;
             return;
         }
         let mut cmds: Vec<Action> = Vec::new();
@@ -1799,7 +2846,7 @@ impl ReaderApp {
             "单栏"
         };
         let font_size = self.settings.font_size;
-        egui::Area::new(egui::Id::unique("epubrust_toolbar"))
+        let shown = egui::Area::new(egui::Id::unique("epubrust_toolbar"))
             .anchor(Align2::LEFT_TOP, Vec2::new(8.0, 5.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
@@ -1853,6 +2900,9 @@ impl ReaderApp {
                         });
                     });
             });
+        // 记下本帧工具栏矩形：下一帧的「靠近」判定与滚轮隔离都以它为准
+        self.toolbar_rect = Some(shown.response.rect);
+        self.float_rects.push(shown.response.rect);
         for c in cmds {
             self.apply_action(ctx, c);
         }
@@ -1891,10 +2941,12 @@ impl ReaderApp {
     }
 
     fn draw_toc(&mut self, ctx: &Context, theme: Theme) {
-        let Some(book) = self.book.as_ref() else { return };
-        if !book.toc_open {
+        if !self.book.as_ref().map(|b| b.toc_open).unwrap_or(false) {
+            // 目录关闭时清掉上一帧记录的矩形，否则滚轮会被一个已经不存在的窗口继续拦截
+            self.toc_rect = None;
             return;
         }
+        let Some(book) = self.book.as_ref() else { return };
         let entries: Vec<(usize, String, Option<usize>)> = book
             .flat_toc
             .iter()
@@ -1910,7 +2962,7 @@ impl ReaderApp {
         };
         let mut open = true;
         let mut jump: Option<usize> = None;
-        egui::Window::new("目录")
+        let shown = egui::Window::new("目录")
             .open(&mut open)
             .default_width(292.0)
             .default_pos(Pos2::new(20.0, 52.0))
@@ -1964,6 +3016,8 @@ impl ReaderApp {
                             });
                     });
             });
+        // 记下窗口矩形（含标题栏），供下一帧的滚轮处理判断指针是否在目录内
+        self.toc_rect = shown.as_ref().map(|r| r.response.rect);
         if let Some(ch) = jump {
             self.goto_chapter(ch, 0);
         }
@@ -1971,6 +3025,7 @@ impl ReaderApp {
             if let Some(b) = self.book.as_mut() {
                 b.toc_open = false;
             }
+            self.toc_rect = None;
         }
     }
 
@@ -1982,7 +3037,7 @@ impl ReaderApp {
         let mut do_search = false;
         let mut need_focus = self.focus_search;
         let msg = self.search_msg.clone().unwrap_or_default();
-        egui::Area::new(egui::Id::unique("epubrust_search"))
+        let shown = egui::Area::new(egui::Id::unique("epubrust_search"))
             .anchor(Align2::CENTER_TOP, Vec2::new(0.0, TOP_BAR_H + 8.0))
             .order(egui::Order::Tooltip)
             .show(ctx, |ui| {
@@ -2021,6 +3076,7 @@ impl ReaderApp {
                     });
             });
         self.focus_search = false;
+        self.float_rects.push(shown.response.rect);
         if do_search {
             self.search_next();
         }
@@ -2073,7 +3129,7 @@ impl ReaderApp {
             Some(b) => (b.css_files, b.css_bytes, b.faces.len(), b.bad_faces),
             None => (0, 0, 0, 0),
         };
-        egui::Window::new("样式与排版")
+        let shown = egui::Window::new("样式与排版")
             .open(&mut open)
             .default_width(470.0)
             .default_pos(Pos2::new(300.0, 80.0))
@@ -2199,6 +3255,10 @@ impl ReaderApp {
                     );
                 });
             });
+        // 登记本窗口矩形：在样式面板内滚动时只滚面板，正文不跟着翻页
+        if let Some(r) = shown {
+            self.float_rects.push(r.response.rect);
+        }
         if reset {
             cfg = StyleConfig::default();
         }
@@ -2218,7 +3278,7 @@ impl ReaderApp {
             return;
         }
         let mut open = true;
-        egui::Window::new("快捷键与说明")
+        let shown = egui::Window::new("快捷键与说明")
             .open(&mut open)
             .default_width(430.0)
             .default_pos(Pos2::new(340.0, 90.0))
@@ -2226,12 +3286,17 @@ impl ReaderApp {
             .resizable(true)
             .show(ctx, |ui| {
                 ui.label(
-                    egui::RichText::new("EPUBRust · 纯 Rust 自绘 EPUB 阅读器")
+                    egui::RichText::new("Epub Reader Rust 版本")
                         .color(theme.heading)
                         .strong(),
                 );
                 ui.label(
-                    egui::RichText::new("参考 EPUB Lite Reader（Green Yoga Inc，MIT）设计")
+                    egui::RichText::new("纯 Rust 自绘 EPUB 阅读器")
+                        .color(theme.heading)
+                        .size(12.5),
+                );
+                ui.label(
+                    egui::RichText::new("GitHub: https://github.com/asuplive/EPUBRust")
                         .color(theme.muted)
                         .size(12.0),
                 );
@@ -2272,6 +3337,10 @@ impl ReaderApp {
                     .size(11.5),
                 );
             });
+        // 登记本窗口矩形：在窗口内滚动时只滚这份说明，书籍正文不跟着翻页
+        if let Some(r) = shown {
+            self.float_rects.push(r.response.rect);
+        }
         if !open {
             self.show_help = false;
         }
@@ -2290,7 +3359,7 @@ impl ReaderApp {
             .iter()
             .map(|r| (r.path.clone(), r.title.clone(), r.opened_at))
             .collect();
-        egui::Window::new("最近打开")
+        let shown = egui::Window::new("最近打开")
             .open(&mut open)
             .default_width(420.0)
             .default_pos(Pos2::new(300.0, 120.0))
@@ -2318,6 +3387,10 @@ impl ReaderApp {
                     clear = true;
                 }
             });
+        // 登记本窗口矩形：在最近打开窗口内滚动时只滚窗口，正文不跟着翻页
+        if let Some(r) = shown {
+            self.float_rects.push(r.response.rect);
+        }
         if let Some(p) = pick {
             self.show_recent = false;
             self.open_path(ctx, Path::new(&p));
@@ -2344,7 +3417,7 @@ impl ReaderApp {
                 ui.vertical_centered(|ui| {
                     ui.add_space(10.0);
                     ui.label(
-                        egui::RichText::new("EPUBRust")
+                        egui::RichText::new("Epub Reader")
                             .size(40.0)
                             .strong()
                             .color(theme.heading),
@@ -2561,6 +3634,70 @@ fn circle_texture(tex: egui::TextureId, rect: Rect) -> egui::Shape {
     egui::Shape::mesh(mesh)
 }
 
+/// 生成装饰盒的「可带圆角」描边路径。
+///
+/// `egui` 自带的 `rect_stroke` 只能画完整的闭合框，而分页阅读器里的卡片经常被页
+/// 边界切开：首页要画顶边 + 两个上圆角，末页要画底边 + 两个下圆角。因此这里按需
+/// 拼出折线路径（圆角用 6 段采样近似），交由调用方一次性描边。
+fn deco_box_path(rect: Rect, r_top: f32, r_bot: f32, draw_top: bool, draw_bottom: bool) -> Vec<Vec<Pos2>> {
+    use std::f32::consts::PI;
+    fn arc(out: &mut Vec<Pos2>, cx: f32, cy: f32, r: f32, a0: f32, a1: f32) {
+        const N: usize = 8;
+        if r <= 0.01 {
+            return;
+        }
+        for i in 1..=N {
+            let t = a0 + (a1 - a0) * (i as f32 / N as f32);
+            out.push(Pos2::new(cx + r * t.cos(), cy + r * t.sin()));
+        }
+    }
+    let (x0, y0, x1, y1) = (rect.left(), rect.top(), rect.right(), rect.bottom());
+    let rt = if draw_top { r_top.max(0.0) } else { 0.0 };
+    let rb = if draw_bottom { r_bot.max(0.0) } else { 0.0 };
+    // 关键：四条边拆成「上边带角 / 左边 / 右边 / 下边带角」四条独立折线。
+    // 早期版本把它们串成一条折线，当盒子只有上边没有下边（卡片跨页的第一段）时，
+    // 折线会从右边末端直接连回左边起点，横跨整个盒子画出一条对角线——这正是
+    // 单栏偶尔、双栏频繁出现的「斜线」。拆开画后任意边组合都不会跨接。
+    let mut segs: Vec<Vec<Pos2>> = Vec::with_capacity(4);
+    if draw_top {
+        let mut s: Vec<Pos2> = Vec::with_capacity(20);
+        s.push(Pos2::new(x0, y0 + rt));
+        arc(&mut s, x0 + rt, y0 + rt, rt, PI, PI * 1.5);
+        s.push(Pos2::new(x1 - rt, y0));
+        arc(&mut s, x1 - rt, y0 + rt, rt, PI * 1.5, PI * 2.0);
+        s.push(Pos2::new(x1, y0 + rt));
+        segs.push(s);
+    }
+    let mut left: Vec<Pos2> = Vec::with_capacity(12);
+    left.push(Pos2::new(x0, if draw_top { y0 + rt } else { y0 }));
+    if draw_bottom {
+        left.push(Pos2::new(x0, y1 - rb));
+        arc(&mut left, x0 + rb, y1 - rb, rb, PI, PI * 0.5);
+    } else {
+        left.push(Pos2::new(x0, y1));
+    }
+    segs.push(left);
+    let mut right: Vec<Pos2> = Vec::with_capacity(12);
+    right.push(Pos2::new(x1, if draw_top { y0 + rt } else { y0 }));
+    if draw_bottom {
+        right.push(Pos2::new(x1, y1 - rb));
+        arc(&mut right, x1 - rb, y1 - rb, rb, 0.0, PI * 0.5);
+    } else {
+        right.push(Pos2::new(x1, y1));
+    }
+    segs.push(right);
+    if draw_bottom {
+        let mut s: Vec<Pos2> = Vec::with_capacity(20);
+        s.push(Pos2::new(x0, y1 - rb));
+        arc(&mut s, x0 + rb, y1 - rb, rb, PI, PI * 0.5);
+        s.push(Pos2::new(x1 - rb, y1));
+        arc(&mut s, x1 - rb, y1 - rb, rb, PI * 0.5, 0.0);
+        segs.push(s);
+    }
+    segs.retain(|s| s.len() >= 2);
+    segs
+}
+
 /// 绘制一个原书装饰盒（论坛帖子外框 / 引用虚线框 / 标题下分隔线）。
 ///
 /// `origin` 是当前列左上角，`page_y0` 是该页在文档坐标系里的起点，
@@ -2574,18 +3711,53 @@ fn paint_deco_box(
     br: &pagination::BoxRect,
     ink: Color32,
 ) {
-    let y0 = origin.y + (br.rect.top() - page_y0);
-    let y1 = origin.y + (br.rect.bottom() - page_y0);
+    // 盒矩形必须是有限坐标：排版层若因样式值异常（NaN / inf）算出坏矩形，
+    // 后续每条边都会变成跨越整屏的怪线。这里先挡掉，避免把污染扩散到绘制层。
+    if !(br.rect.min.x.is_finite()
+        && br.rect.min.y.is_finite()
+        && br.rect.max.x.is_finite()
+        && br.rect.max.y.is_finite())
+    {
+        if ReaderApp::debug_geo() {
+            eprintln!("[geo] 盒矩形非法 {:?}", br.rect);
+        }
+        return;
+    }
+    let y0 = (origin.y + (br.rect.top() - page_y0)).clamp(origin.y - 4.0, origin.y + page_h + 4.0);
+    let y1 = (origin.y + (br.rect.bottom() - page_y0)).clamp(origin.y - 4.0, origin.y + page_h + 4.0);
     let x0 = origin.x + br.rect.left();
     let x1 = origin.x + br.rect.right();
     if y1 - y0 < 0.5 || x1 - x0 < 2.0 {
         return;
     }
     let rect = Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1));
-    // 圆角只做轻度还原：CSS 的 radius 常写成大值，完全照搬会把卡片画成胶囊
-    let r = br.facts.radius_px.clamp(0.0, 6.0).round() as u8;
+    // 贴页顶 / 贴页底的判定（跨页盒在切页处要敞开：只画本页真实存在的边）
+    let at_top = (br.rect.top() - page_y0).abs() <= 0.75;
+    let bottom_line_w = br.facts.b_bottom.map(|e| e.width.clamp(0.4, 6.0)).unwrap_or(1.0);
+    let at_bot = (page_y0 + page_h - br.rect.bottom()).abs() <= (bottom_line_w * 0.5 + 1.5).max(2.0);
+    let draw_top = br.first || at_top;
+    let draw_bottom = br.last || at_bot;
+    // 圆角半径：按 CSS 语义封顶到「短边一半」（超过即胶囊）。旧实现粗暴截到
+    // 6px，原书 `border-radius:8px` 被削得几乎看不出；更关键的是四条边框各自
+    // 画成直线段，四角永远是尖角，声明的圆角在边框上完全不显示。
+    let radius = br
+        .facts
+        .radius_px
+        .max(0.0)
+        .min(rect.height().min(rect.width()) * 0.5);
+    let ri = radius.round().clamp(0.0, 120.0) as u8;
     if let Some(bg) = br.facts.bg {
-        painter.rect_filled(rect, egui::CornerRadius::same(r), bg);
+        // 圆角背景只在真正有角的那一侧生效（跨页盒被切开的一侧是直边）
+        painter.rect_filled(
+            rect,
+            egui::CornerRadius {
+                nw: if draw_top { ri } else { 0 },
+                ne: if draw_top { ri } else { 0 },
+                sw: if draw_bottom { ri } else { 0 },
+                se: if draw_bottom { ri } else { 0 },
+            },
+            bg,
+        );
     }
     let edge = |e: Option<css::BorderEdge>| -> Option<(Stroke, css::BorderLine)> {
         e.filter(|e| e.visible()).map(|e| {
@@ -2593,16 +3765,71 @@ fn paint_deco_box(
             (Stroke::new(e.width.clamp(0.4, 6.0), col), e.line)
         })
     };
+    // 四边框同色 / 同宽 / 同为实线的「整圈框」走圆角路径。
+    let uniform_edge = match (br.facts.b_top, br.facts.b_right, br.facts.b_bottom, br.facts.b_left) {
+        (Some(t), Some(rg), Some(b), Some(l))
+            if t.line == css::BorderLine::Solid
+                && rg.line == css::BorderLine::Solid
+                && b.line == css::BorderLine::Solid
+                && l.line == css::BorderLine::Solid =>
+        {
+            let w = t.width;
+            let same = t.color == rg.color
+                && t.color == b.color
+                && t.color == l.color
+                && (rg.width - w).abs() < 0.05
+                && (b.width - w).abs() < 0.05
+                && (l.width - w).abs() < 0.05;
+            same.then_some((w, t.color))
+        }
+        _ => None,
+    };
+    if let Some((w, col)) = uniform_edge.filter(|_| draw_top || draw_bottom) {
+        let w = w.clamp(0.4, 6.0);
+        let stroke = Stroke::new(w, col.unwrap_or(ink));
+        // 线心落在矩形内侧半个线宽处，与旧的直线绘制保持同一基准
+        let mut inner = rect.shrink(w * 0.5);
+        // 底边贴页底时整体上移进页内，避免被页级裁剪切掉一半
+        let max_bot = origin.y + page_h - w * 0.5 - 0.25;
+        if inner.bottom() > max_bot {
+            let nb = max_bot.max(inner.top() + 1.0);
+            inner = Rect::from_min_max(inner.min, Pos2::new(inner.max.x, nb));
+        }
+        let r_tb = if draw_top {
+            radius
+                .min(inner.width() * 0.5)
+                .min(inner.height() * 0.5)
+        } else {
+            0.0
+        };
+        let r_bb = if draw_bottom {
+            radius
+                .min(inner.width() * 0.5)
+                .min(inner.height() * 0.5)
+        } else {
+            0.0
+        };
+        let segs = deco_box_path(inner, r_tb, r_bb, draw_top, draw_bottom);
+        // 折线一律拆成独立线段落墨：即便某个端点异常，最多坏一段短线段，
+        // 不会被 epaint 连成一条贯穿版面的长斜线（「一圈方框变斜线」的兜底）。
+        for pts in segs {
+            for w in pts.windows(2) {
+                let (a, b) = (w[0], w[1]);
+                if !(a.x.is_finite() && a.y.is_finite() && b.x.is_finite() && b.y.is_finite()) {
+                    if ReaderApp::debug_geo() {
+                        eprintln!("[geo] 盒边端点非法 {a:?} -> {b:?}");
+                    }
+                    continue;
+                }
+                painter.line_segment([a, b], stroke);
+            }
+        }
+        return;
+    }
     // 跨页盒：原书 `page-break-inside: avoid` 只对「不超过一页」的卡片有效；内容本身
     // 超过一页的帖子在分页阅读器里必然被切开。此时盒段在页底 / 页首会敞口，这里在
     // 切页处补画同色同宽的横线（颜色、线宽全部取自原书 border 声明，不额外造色），
     // 让被切开的卡片在每页看起来仍是闭合的。段贴页顶画上边、贴页底画下边。
-    let at_top = (br.rect.top() - page_y0).abs() <= 0.75;
-    // 贴页底的判定要放宽到一个线宽：分页时 y1 会被夹到页底，但抗锯齿余量、
-    // 亚像素取整会让差值略大于 0.75，判定失败就整条底边不画 —— 用户看到的就是
-    // 「1 楼超长卡片最后一页底部被页边界截掉」。宁可多画一条同色边框线闭合卡片。
-    let bottom_line_w = br.facts.b_bottom.map(|e| e.width.clamp(0.4, 6.0)).unwrap_or(1.0);
-    let at_bot = (page_y0 + page_h - br.rect.bottom()).abs() <= (bottom_line_w * 0.5 + 1.5).max(2.0);
     if (br.first || at_top)
         && let Some((s, l)) = edge(br.facts.b_top)
     {

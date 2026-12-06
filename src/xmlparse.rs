@@ -345,14 +345,38 @@ impl<'a> Parser<'a> {
             return;
         }
         if matches!(local_name(&name), "script" | "style") {
-            // script / style 内容整体跳过
-            let needle = format!("</{}", local_name(&name).to_lowercase());
+            // script / style 内容按原样整段跳过解析（里面不是标记语言），
+            // 但 `<style>` 的文本要留下来：fixed-layout 电子书把真正的版式
+            // （`#TextContainer{transform:scale(...)}`）写在页面内嵌样式表里，
+            // 丢了这段 CSS 就无法还原图文位置。script 直接丢弃。
+            let local = local_name(&name).to_lowercase();
+            let keep = local == "style";
+            let needle = format!("</{}", local);
             let from = self.i.min(self.b.len());
-            let rest_lower = self.s[from..].to_lowercase();
-            match rest_lower.find(&needle) {
-                Some(p) => self.i = from + p,
-                None => self.i = self.b.len(),
+            let mut node = node;
+            let (text, advance) = match find_ci(&self.b[from..], needle.as_bytes()) {
+                Some(p) => (
+                    if keep {
+                        String::from_utf8_lossy(&self.b[from..from + p]).to_string()
+                    } else {
+                        String::new()
+                    },
+                    from + p,
+                ),
+                None => (
+                    if keep {
+                        String::from_utf8_lossy(&self.b[from..]).to_string()
+                    } else {
+                        String::new()
+                    },
+                    self.b.len(),
+                ),
+            };
+            if !text.is_empty() {
+                node.text.push_str(&text);
+                node.seq.push(SeqItem::Text(text));
             }
+            self.i = advance;
             self.attach(node);
             self.skip_until(">");
             return;
@@ -365,6 +389,19 @@ impl<'a> Parser<'a> {
             self.i += 1;
         }
     }
+}
+
+/// 大小写不敏感地在字节串里查找 ASCII 子串（用于定位 `</style>` 之类的结束标签）。
+fn find_ci(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return None;
+    }
+    (0..=hay.len() - needle.len()).find(|&i| {
+        hay[i..i + needle.len()]
+            .iter()
+            .zip(needle)
+            .all(|(a, b)| a.to_ascii_lowercase() == *b)
+    })
 }
 
 fn is_name_end(b: u8) -> bool {

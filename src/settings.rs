@@ -39,15 +39,25 @@ impl Default for Settings {
             theme: 0,
             // 正文基准字号 / 行距对齐本机 EPUB Lite Reader（`temp/pix.py` 逐像素实测标定）：
             // 该书 `body { font-size:112%; line-height:1.62 }`，渲染字号 = font_size × 1.12。
-            // 实测 font_size=16 时汉字墨高中位 18px（目标 15±1px），按 15/17.92 折算到 13.4，
-            // 渲染字号正好 15.0px。之前「字号越大墨高越大」的倍率猜测已作废。
+            //
+            // 基准 EPUB Lite Reader 是 WebView2 应用，正文实际命中原书声明的
+            // 「Noto Serif CJK SC」（本机即 C:\Windows\Fonts\NotoSerifSC-VF.ttf），
+            // 所以我们改用同一款衬线字体后，字形比之前用的微软雅黑小一档、字缝也宽回来。
+            // 20XX-12-06 逐像素复核（chapter 3 同页对比 lite-1.png）：
+            //   font_size=13.4/line_spacing=1.79 + 雅黑 → 墨高 14px，字间空白中位 1px，`gap<=1` 占 50%
+            //   font_size=15.0/line_spacing=1.60 + Noto Serif SC → 墨高 15px，行距 30px，字间空白中位 2px，`gap<=1` 占 35%
+            //   基准 lite-1.png → 墨高 15px，行距 30px，字间空白中位 2px，`gap<=1` 占 33.5%
+            // 后者三项指标全部落进基准公差，故选为出厂默认。
             // 行距与字号解耦：块行比 = 1.62 × (line_spacing / 1.45)，
-            // 15.0 × 1.62 × (1.79 / 1.45) = 30.0px，落进基准行距 30±1px。
-            font_size: 13.4,
-            line_spacing: 1.79,
+            // 16.8 × 1.62 × (1.60 / 1.45) = 30.0px。
+            font_size: 15.0,
+            line_spacing: 1.60,
             columns: 1,
-            // 页边距对齐基准版心：左边界 54px（右侧另有 16px 滚动条槽位，见 app.rs）。
-            margin: 54.0,
+            // 页边距对齐基准版心：`margin` 是页面矩形到版心的**净留白参数**，不是截图里的
+            // 实测留白——窗口边框 + `body { margin: 0 0.6em }` 还会各叠一截。
+            // 1600×900 截图实测：margin=54 → 正文左边界 73px；margin=36 → 55px。
+            // 基准 EPUB Lite Reader 实测左边界 54px，故取 36。左右仍严格对称。
+            margin: 36.0,
             column_gap: 46.0,
             immersive: false,
             style: css::StyleConfig::default(),
@@ -61,9 +71,13 @@ impl Default for Settings {
 
 /// 旧版本的出厂默认字号 / 行距 / 页边距。仅当配置文件里恰好是列出的这些「旧默认值」时，
 /// 才在读取后升级为新默认值；用户自己调过的数值一律保留。
-const LEGACY_LAYOUT: [(f32, f32, f32); 5] = [
+const LEGACY_LAYOUT: [(f32, f32, f32); 7] = [
     // 更早的出厂默认
     (19.0, 1.55, 44.0),
+    // 上一版出厂默认（已换 Noto Serif SC，但页边距参数仍是 54，实测正文左边界比基准多 19px 的那一版）
+    (15.0, 1.60, 54.0),
+    // 上一版出厂默认（章首用微软雅黑、字体度量与基准不同，墨高只有 14px、字缝普遍 1px 的那一版）
+    (13.4, 1.79, 54.0),
     // 上一版出厂默认（墨高只有 12px、段间距被 0.28em 撑到 47px 的那一版）
     (12.5, 1.92, 44.0),
     // 再上一版出厂默认（墨高 12px、卡片间隙 8~15px 的那一版）
