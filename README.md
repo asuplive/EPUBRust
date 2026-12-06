@@ -749,7 +749,4 @@ $env:EPUBRUST_BENCH = "1"       # 打开后在 stderr 打印阶段耗时
 
 ## 9. 许可
 
-本项目以 MIT 协议发布，全文见 [LICENSE](LICENSE)。设计参考 **EPUB Lite Reader**（Green Yoga Inc，MIT 协议，GitHub 公开），其版权与许可声明归原作者所有；本项目为独立实现，未包含其源代码。
-*（内容由AI生成，仅供参考）*
-*（内容由AI生成，仅供参考）*
-*（内容由AI生成，仅供参考）*
+本项目以 MIT 协议发布，全文见 [LICENSE](LICENSE)。
