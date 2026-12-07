@@ -1257,17 +1257,16 @@ impl ReaderApp {
         self.persist(false);
     }
 
-    /// 切换样式模式（0..3），越界忽略
+    /// 切换样式模式（索引按 `Mode::all()` 顺序，越界忽略）
     fn set_style_mode(&mut self, ctx: &Context, idx: usize) {
-        if idx >= Mode::all().len() {
+        let Some(m) = Mode::all().get(idx).copied() else {
+            return;
+        };
+        if self.settings.style.mode == m as usize {
             return;
         }
-        if self.settings.style.mode == idx {
-            return;
-        }
-        self.settings.style.mode = idx;
-        let label = self.settings.style.mode_enum().label();
-        self.toast_ok(format!("样式模式：{label}"));
+        self.settings.style.mode = m as usize;
+        self.toast_ok(format!("样式模式：{}", m.label()));
         self.after_style_change(ctx, false);
     }
 
@@ -1533,8 +1532,10 @@ impl ReaderApp {
             }
             Action::SetStyleMode(i) => self.set_style_mode(ctx, i),
             Action::NextStyleMode => {
-                let next = (self.settings.style.mode + 1) % Mode::all().len();
-                self.set_style_mode(ctx, next);
+                let all = Mode::all();
+                let cur = self.settings.style.mode_enum();
+                let pos = all.iter().position(|m| *m == cur).unwrap_or(0);
+                self.set_style_mode(ctx, (pos + 1) % all.len());
             }
             Action::ToggleEmbeddedCss => {
                 self.settings.style.embedded_css = !self.settings.style.embedded_css;
@@ -1588,19 +1589,14 @@ impl ReaderApp {
         let picked = rfd::FileDialog::new()
             .add_filter(
                 "电子书（全部支持格式）",
-                &[
-                    "epub", "txt", "rtf", "htm", "html", "fb2", "fb3", "odt", "pdb", "mobi",
-                    "azw3", "cbz", "cbt", "cb7", "lnk",
-                ],
+                &["epub", "txt", "mobi", "azw3", "lnk"],
             )
             .add_filter("EPUB 电子书", &["epub"])
-            .add_filter("纯文本 / RTF", &["txt", "rtf"])
-            .add_filter("网页 / FictionBook", &["htm", "html", "fb2", "fb3", "odt"])
-            .add_filter("Kindle / PalmDoc", &["mobi", "azw3", "pdb"])
-            .add_filter("漫画包", &["cbz", "cbt", "cb7"])
+            .add_filter("纯文本", &["txt"])
+            .add_filter("Kindle（MOBI / AZW3）", &["mobi", "azw3"])
             .add_filter("书签快捷方式（.lnk）", &["lnk"])
             .add_filter("所有文件", &["*"])
-            .set_title("选择 EPUB 文件")
+            .set_title("选择电子书文件")
             .pick_file();
         if let Some(path) = picked {
             self.open_path(ctx, &path);

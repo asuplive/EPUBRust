@@ -1,6 +1,6 @@
 [package]
 name = "epubrust"
-version = "0.3.3"
+version = "0.3.4"
 edition = "2024"
 rust-version = "1.85"
 description = "Epub Reader - a fast, keyboard-driven multi-format ebook reader for Windows"
@@ -16,15 +16,6 @@ rfd = { version = "0.15", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 encoding_rs = "0.8"
-# CB7（7-Zip 压缩的漫画包）解压：纯 Rust 实现，不依赖 7z.dll / 7z.exe
-sevenz-rust = "0.6"
-# CHM（ITSF 容器 + LZX 解压）：纯 Rust 实现，不依赖 hh.exe / chmlib
-libchm = "0.3.1"
-# DOC（Word 97-2003 的 OLE 复合文档容器）：纯 Rust 实现，不依赖 Word / 转换器
-cfb = "0.10"
-# PDF：运行时动态加载随包分发的 pdfium.dll（不编译期链接，缺 dll 时只给中文提示）
-libloading = "0.8"
-
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",

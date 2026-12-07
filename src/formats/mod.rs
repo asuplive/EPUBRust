@@ -5,26 +5,16 @@
 //! `pagination::build_doc_range`，因此分页、双栏、主题、快捷键、目录、进度、
 //! 位置记忆对新格式自动生效，不需要任何新渲染体系。
 //!
-//! 除 PDF / DjVu 外均为纯 Rust 实现，不依赖任何外部 dll / exe：
-//! * 容器：zip（CBZ / FB3 / ODT）、tar（CBT）、7z（CB7，纯 Rust sevenz-rust）
-//! * 文本：TXT、RTF（自写解析）、HTML、FB2（`xmlparse`）
-//! * 二进制：PDB/PalmDoc、MOBI、AZW3（自写 PalmDOC 解压 + PalmDB 记录解析）
+//! 0.3.4 起只保留 EPUB / TXT / MOBI / AZW3 四种格式（EPUB 走 [`crate::epub`]）：
+//! * TXT：[`plain`] 自写章节识别与段落切分
+//! * MOBI / AZW3：[`palm`] 自写 PalmDB 记录解析 + PalmDOC 解压 + MOBI/KF8 头解析
 //!
-//! 两个例外都需要随包分发的原生组件（缺失时只给中文提示，绝不崩溃）：
-//! * PDF：[`pdf`] 运行时动态加载 `pdfium.dll`，逐页渲染位图
-//! * DjVu：[`djvu`] 调用 `tools\ddjvu.exe`（DjVuLibre）逐页转 ppm 再编码 PNG
+//! 全部为纯 Rust 实现，**不依赖任何外部 dll / exe**，因此 Release 可以只有一个 exe。
+//! PDF（pdfium.dll）、DjVu（ddjvu.exe）以及 FB2/FB3/ODT/CHM/DOC/XPS/漫画包等
+//! 格式在 0.3.4 一并取消。
 
-pub mod chm;
-pub mod comic;
-pub mod djvu;
-pub mod doc;
-pub mod fb;
-pub mod htmlbook;
-pub mod odt;
 pub mod palm;
-pub mod pdf;
 pub mod plain;
-pub mod xps;
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -37,22 +27,8 @@ use crate::epub::TocEntry;
 pub fn open(path: &Path, ext: &str) -> Result<FlatBook, String> {
     match ext {
         "txt" => plain::open_txt(path),
-        "rtf" => plain::open_rtf(path),
-        "htm" | "html" => htmlbook::open(path),
-        "fb2" => fb::open_fb2(path),
-        "fb3" => fb::open_fb3(path),
-        "odt" => odt::open(path),
-        "pdb" => palm::open_pdb(path),
         "mobi" => palm::open_mobi(path),
         "azw3" => palm::open_azw3(path),
-        "cbz" => comic::open_zip(path),
-        "cbt" => comic::open_tar(path),
-        "cb7" => comic::open_7z(path),
-        "xps" => xps::open(path),
-        "chm" => chm::open(path),
-        "doc" => doc::open(path),
-        "pdf" => pdf::open(path),
-        "djvu" | "djv" => djvu::open(path),
         _ => Err(format!("暂不支持的格式：{ext}")),
     }
 }
@@ -154,11 +130,15 @@ impl Builder {
 
 /// 由（标题，层级，章节下标）生成多级目录。
 fn toc_entries(items: &[(String, usize, usize)]) -> Vec<TocEntry> {
+    // 关键点：`lv < level` 一律结束本层，**不因当前层还空着就继续吞条目**。
+    // 早先写成 `lv < level && !out.is_empty()`，扁平目录（全部 level=0）会被
+    // 逐条塞进上一层的第一条里，目录看起来就成了「第 1 部分、空一格的第 2 部分、
+    // 空两格的第 3 部分」的斜形阶梯。
     fn build(items: &[(String, usize, usize)], pos: &mut usize, level: usize) -> Vec<TocEntry> {
         let mut out: Vec<TocEntry> = Vec::new();
         while *pos < items.len() {
             let (title, lv, idx) = items[*pos].clone();
-            if lv < level && !out.is_empty() {
+            if lv < level {
                 break;
             }
             *pos += 1;
@@ -175,7 +155,10 @@ fn toc_entries(items: &[(String, usize, usize)]) -> Vec<TocEntry> {
         out
     }
     let mut pos = 0usize;
-    build(items, &mut pos, 0)
+    // 起点取第一条的层级，兼容「首条就是二级标题」的目录，避免整份目录被塞进
+    // 一个并不存在的虚拟根节点里。
+    let base = items.first().map(|x| x.1).unwrap_or(0);
+    build(items, &mut pos, base)
 }
 
 /// HTML / XML 文本转义。
@@ -409,4 +392,47 @@ fn digits_end(b: &[u8], from: usize) -> usize {
         i += 1;
     }
     i
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn flat(n: usize) -> Vec<(String, usize, usize)> {
+        (0..n).map(|i| (format!("第 {} 部分", i + 1), 0, i)).collect()
+    }
+
+    #[test]
+    fn flat_levels_do_not_nest() {
+        // 回归：全部 level=0 的扁平目录必须保持平铺，不能出现「斜形缩进」阶梯
+        let out = toc_entries(&flat(4));
+        assert_eq!(out.len(), 4);
+        assert!(out.iter().all(|e| e.children.is_empty()));
+        assert_eq!(out[2].title, "第 3 部分");
+    }
+
+    #[test]
+    fn nested_levels_keep_hierarchy() {
+        let items = vec![
+            ("第一卷".to_string(), 0usize, 0usize),
+            ("第一章".to_string(), 1, 1),
+            ("第二章".to_string(), 1, 2),
+            ("第二卷".to_string(), 0, 3),
+        ];
+        let out = toc_entries(&items);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].children.len(), 2);
+        assert_eq!(out[1].title, "第二卷");
+    }
+
+    #[test]
+    fn toc_starting_at_second_level_is_not_nested_under_ghost() {
+        let items = vec![
+            ("第一章".to_string(), 1usize, 0usize),
+            ("第二章".to_string(), 1, 1),
+        ];
+        let out = toc_entries(&items);
+        assert_eq!(out.len(), 2);
+        assert!(out.iter().all(|e| e.children.is_empty()));
+    }
 }

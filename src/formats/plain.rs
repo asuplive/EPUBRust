@@ -80,19 +80,26 @@ pub fn from_text(
         if preface.trim().chars().count() >= 20 {
             b.chapter("卷首", 0, text_to_html(&preface));
         }
+        // 章节标题后面没有正文的（页眉重复、孤立标题）不算一章：早期版本会给它
+        // 塞一句「（本章无正文）」，MOBI/AZW3 里每页页眉都会重复一次章名，目录里
+        // 就会冒出成片的空章。标题完全相同的相邻条目也只保留第一次出现。
+        let mut last_title = String::new();
         for (n, &start) in heads.iter().enumerate() {
             let end = heads.get(n + 1).copied().unwrap_or(lines.len());
             let title = lines[start].trim().to_string();
             let body = lines[start + 1..end].join("\n");
-            let body = if body.trim().is_empty() {
-                "<p>（本章无正文）</p>".to_string()
-            } else {
-                text_to_html(&body)
-            };
-            b.chapter(title, 0, body);
+            if body.trim().is_empty() {
+                continue;
+            }
+            if title == last_title {
+                continue;
+            }
+            b.chapter(title.clone(), 0, text_to_html(&body));
+            last_title = title;
         }
-    } else {
-        // 没有可识别的章节标题：按约 6000 字切分，切成多段保证目录可用
+    }
+    if b.chapter_count() == 0 {
+        // 没有可识别的章节标题（或标题后面全没正文）：按约 6000 字切分，切成多段保证目录可用
         let mut parts: Vec<String> = Vec::new();
         let mut cur = String::new();
         let mut chars = 0usize;
@@ -135,19 +142,35 @@ pub fn is_heading_line(line: &str) -> bool {
     if n > 40 {
         return false;
     }
+    // Chapter 12 / CHAPTER ONE / CHAPTER I. —— 英文标题常见形如「CHAPTER I.」，
+    // 末尾那个句号不能当成「正文句子」的判据，否则整本书只能认出条把标题。
+    let lower: String = t.to_ascii_lowercase();
+    let bare = lower.trim_end_matches('.').trim_end();
+    if bare.len() < lower.len() || !bare.is_empty() {
+        for p in ["chapter ", "part ", "prologue", "epilogue"] {
+            if bare.starts_with(p) && bare.chars().count() <= 32 {
+                return true;
+            }
+        }
+    }
     // 标题行不应以句号/逗号结尾（正文句子常见）
     if matches!(cs[n - 1], '。' | '，' | '、' | '；' | '：' | '.' | ',' | ';' | ':') {
         return false;
     }
     // 第X章 / 第X回 / 第X节 / 第X卷 …
     if cs[0] == '第' {
+        // 「第 3 章」「第 三 章」这类带空格的写法也算标题
         let mut i = 1;
+        while i < n && cs[i].is_whitespace() {
+            i += 1;
+        }
+        let digit_start = i;
         while i < n
             && (cs[i].is_ascii_digit() || "零〇一二三四五六七八九十百千两".contains(cs[i]))
         {
             i += 1;
         }
-        if i > 1 {
+        if i > digit_start {
             while i < n && cs[i].is_whitespace() {
                 i += 1;
             }
@@ -167,13 +190,6 @@ pub fn is_heading_line(line: &str) -> bool {
     }
     for p in ["番外", "序章", "楔子", "引子", "尾声", "后记"] {
         if t.starts_with(p) && n <= p.chars().count() + 10 {
-            return true;
-        }
-    }
-    // Chapter 12 / CHAPTER ONE
-    let lower = t.to_ascii_lowercase();
-    for p in ["chapter ", "part ", "prologue", "epilogue"] {
-        if lower.starts_with(p) && n <= 32 {
             return true;
         }
     }
@@ -509,4 +525,36 @@ pub fn book_from_text(
     format: &'static str,
 ) -> Result<FlatBook, String> {
     formats::plain::from_text(path, text, format, "", None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn english_chapter_with_period_is_heading() {
+        // MOBI/AZW3 里章名常写成「CHAPTER I.」，末尾句号不能否决标题判断
+        assert!(is_heading_line("CHAPTER I."));
+        assert!(is_heading_line("Chapter 12"));
+        assert!(is_heading_line("第一章 初见"));
+        assert!(is_heading_line("第 3 章"));
+        assert!(!is_heading_line("他翻到第一章，看了很久才合上书。"));
+    }
+
+    #[test]
+    fn flat_chinese_toc_is_flat() {
+        let text = "第一章 甲\n正文甲\n第二章 乙\n正文乙\n第三章 丙\n正文丙\n";
+        let b = from_text(Path::new("t.txt"), text, "TXT", "", None).unwrap();
+        assert_eq!(b.toc.len(), 3);
+        assert!(b.toc.iter().all(|e| e.children.is_empty()));
+        assert_eq!(b.titles, vec!["第一章 甲", "第二章 乙", "第三章 丙"]);
+    }
+
+    #[test]
+    fn empty_section_is_skipped() {
+        // 页眉重复导致的「标题后无正文」不应在目录里留下空章
+        let text = "第一章 甲\n正文甲\n第二章 乙\n第一章 甲\n正文甲续\n";
+        let b = from_text(Path::new("t.txt"), text, "TXT", "", None).unwrap();
+        assert_eq!(b.titles, vec!["第一章 甲"]);
+    }
 }

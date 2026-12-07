@@ -371,6 +371,17 @@ mod tests {
     }
 
     #[test]
+    fn duokan_mode_survives_sanitize() {
+        // 多看样式（mode=4）不应被 sanitize 清回原书样式
+        let mut s = Settings::default();
+        s.style.mode = crate::css::Mode::Duokan as usize;
+        let mut s = s.sanitized();
+        assert_eq!(s.style.mode_enum(), crate::css::Mode::Duokan);
+        s.style.sanitize();
+        assert_eq!(s.style.mode, crate::css::Mode::Duokan as usize);
+    }
+
+    #[test]
     fn style_config_sanitized() {
         let mut s = Settings::default();
         s.style.mode = 9;

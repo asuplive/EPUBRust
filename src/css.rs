@@ -25,7 +25,7 @@ pub const ALIGN_CENTER: u8 = 1;
 pub const ALIGN_RIGHT: u8 = 2;
 pub const ALIGN_JUSTIFY: u8 = 3;
 
-/// 四种样式模式（与设置里的 `style_mode` 一一对应）
+/// 五种样式模式（与设置里的 `style_mode` 一一对应）
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Mode {
     /// 原书样式：书内 CSS + 章节 inline，缺失时回落标准书籍样式
@@ -227,7 +227,8 @@ impl StyleConfig {
     }
 
     pub fn sanitize(&mut self) {
-        if self.mode > 3 {
+        // 上限跟随枚举最大值（0=原书 … 4=多看），新增模式时无需再改这里
+        if self.mode > Mode::Duokan as usize {
             self.mode = 0;
         }
         if !self.font_scale.is_finite() {
@@ -2360,6 +2361,22 @@ fn extract_url(v: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mode_all_order_matches_labels() {
+        use super::Mode;
+        let all = Mode::all();
+        assert_eq!(all.len(), 5);
+        assert_eq!(all[0], Mode::Book);
+        assert_eq!(all[1], Mode::Duokan);
+        assert_eq!(all[2].label(), "标准书籍样式");
+        assert_eq!(all[3].label(), "标准 HTML 样式");
+        assert_eq!(all[4].label(), "自定义 CSS");
+        // 持久化值必须与枚举值一致，且能被 from_index 还原
+        for m in all {
+            assert_eq!(Mode::from_index(m as usize), m);
+        }
+    }
+
     use super::*;
 
     fn elem(tag: &str, class: &str) -> Elem {

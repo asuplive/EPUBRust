@@ -15,9 +15,9 @@ AIGC:
 
 # Epub Reader
 
-用 Rust 编写的 Windows 桌面电子书阅读器，多格式（EPUB / TXT / RTF / HTML / FB2 / FB3 / ODT / PDB / MOBI / AZW3 / CBZ / CBT / CB7 / XPS / CHM / DOC / PDF / DjVu，并支持拖入 `.lnk` 快捷方式）。自绘分页渲染、快捷键优先、单栏 / 双栏同屏、5 套成套主题，追求"打开即读、翻页即走"的轻量体验。
+用 Rust 编写的 Windows 桌面电子书阅读器，专注四种主力格式（EPUB / TXT / MOBI / AZW3，另支持拖入 `.lnk` 快捷方式），全部纯 Rust 解析、零外部组件、发布即单个 exe。自绘分页渲染、快捷键优先、单栏 / 双栏同屏、5 套成套主题，追求"打开即读、翻页即走"的轻量体验。
 
-- 版本：0.3.3（统一设置窗口、滚动翻页、多看样式、插图左键放大浮层、滚动进度级阅读位置记忆、在线更新检查与 `.epub` 默认打开程序关联；v0.3.2 的 PDF / DjVu 能力保持不变）
+- 版本：0.3.4（修复 MOBI / AZW3 报「PDB 记录偏移顺序异常」打不开的问题；修复 TXT 目录斜形缩进；格式收敛为 EPUB / TXT / MOBI / AZW3，取消 PDF / DjVu 等格式与全部外部组件，发布单个 exe）
 - 协议：MIT（见 [LICENSE](LICENSE)）
 - 项目主页：<https://github.com/asuplive/EPUBRust>
 - 技术栈：Rust 2024 edition（MSRV 1.85）+ [eframe/egui 0.38](https://github.com/emilk/egui)（glow 后端）
@@ -28,7 +28,7 @@ AIGC:
 
 | 分类 | 能力 |
 | --- | --- |
-| 多格式支持 | 20 种扩展名：`epub` / `txt` / `rtf` / `htm` / `html` / `fb2` / `fb3` / `odt` / `pdb` / `mobi` / `azw3` / `cbz` / `cbt` / `cb7` / `xps` / `chm` / `doc` / `pdf` / `djvu` / `djv`，另加 `.lnk` 快捷方式（解析真实目标后按目标格式打开）。其中 17 种为纯 Rust 解析，不依赖任何外部组件；`pdf` 通过运行时动态加载随包 `pdfium.dll` 渲染，`djvu` / `djv` 调用外部 DjVuLibre 的 `ddjvu.exe` 逐页转图（两者缺失时只给中文提示，不影响其它格式）。所有格式统一产出排版 Block 管线可消费的章节，因而共用分页、双栏、主题、快捷键、目录、进度、位置记忆 |
+| 多格式支持 | 4 种扩展名：`epub` / `txt` / `mobi` / `azw3`，另加 `.lnk` 快捷方式（解析真实目标后按目标格式打开）。**全部为纯 Rust 解析，不依赖任何外部 dll / exe，发布即单个 exe**。所有格式统一产出排版 Block 管线可消费的章节，因而共用分页、双栏、主题、快捷键、目录、进度、位置记忆 |
 | 格式解析（EPUB） | EPUB 2 / EPUB 3；zip 容器 → `META-INF/container.xml` → OPF（`manifest` / `spine` / `metadata`）；目录优先读 `nav.xhtml`，回退 `toc.ncx`（支持多级缩进）；封面、书名、作者、语言；按 spine 顺序渲染章节 |
 | 渲染 | egui 自绘文本分页，**不内嵌任何浏览器/WebView**；保留标题层级、段落、引用、有序/无序列表（含嵌套与序号）、表格、代码块、分隔线、图片（等比缩放、按可用宽度约束）；粗体/斜体/下划线/删除线/上下标/小字等行内样式；链接可点击（外链交系统浏览器、内链跳锚点） |
 | 样式 | 内置迷你 CSS 引擎：**原书样式 / 多看样式 / 标准书籍样式 / 标准 HTML 样式 / 自定义 CSS** 五种模式（`Ctrl+Shift+1`–`5`），支持书内 CSS（manifest + 章节 `<style>` + 元素 `style=""`）、`@media` / `@font-face`、层叠与继承；样式面板可实时微调字号系数、段间距、首行缩进、对齐，并可开关书内 CSS 与内嵌字体（设计参考 KOReader，详见第 5 章）。多看样式侧重还原 2em 首行缩进、1.8 行高、0.7em 段距、标题/引用/诗歌/目录/脚注独立样式、中文标点禁则、Windows 中文字体回退链、图片居中不拉伸、低调链接，并兼容 `duokan-footnote-*` 脚注标记 |
@@ -63,20 +63,11 @@ EPUBRust/
    ├─ epub.rs            # EPUB 容器与 OPF / 目录 / 元数据 / 资源读取
    ├─ book.rs            # 统一书籍抽象：格式探测、扩展名白名单、.lnk 展开、格式分派
    ├─ lnk.rs             # .lnk 快捷方式解析（Shell Link 二进制格式，纯 Rust，无 COM）
-   ├─ samples.rs         # 自检用多格式样本生成器（18 种样本 + .lnk）
+   ├─ samples.rs         # 自检用样本生成器（TXT / MOBI / AZW3 样本 + .lnk）
    ├─ formats/           # 各格式读取器，统一产出 Block 管线可消费的章节
-   │  ├─ mod.rs          # 格式注册与 open() 分派、zip / tar / 7z 解包与资源辅助
+   │  ├─ mod.rs          # 格式注册与 open() 分派、目录树生成（toc_entries）
    │  ├─ plain.rs        # TXT（编码自动识别 / 章节切分 / 空行分段）
-   │  ├─ htmlbook.rs     # HTML / HTM
-   │  ├─ fb.rs           # FB2 / FB3
-   │  ├─ odt.rs          # ODT（含 style.xml 基础样式）
-   │  ├─ palm.rs         # PDB / MOBI / AZW3（PalmDoc / MOBI / KF8 子集）
-   │  ├─ comic.rs        # CBZ / CBT / CB7（按文件名顺序逐图分页）
-   │  ├─ xps.rs          # XPS / OXPS（OPC 容器 + Glyphs 文字重建）
-   │  ├─ chm.rs          # CHM（ITSF/ITSP/PMGL + LZX，内部 HTML 复用 HTML 管线）
-   │  ├─ doc.rs          # DOC（Word 97-2003 CFB + FIB/CLX 片段表）
-   │  ├─ pdf.rs          # PDF（运行时加载 pdfium.dll，逐页渲染成图片页）
-   │  └─ djvu.rs         # DjVu（调外部 ddjvu.exe 逐页转 PPM，再转图片页）
+   │  └─ palm.rs         # MOBI / AZW3（PDB 容器 + PalmDoc 解压 + KF8 正文抽取）
    ├─ xmlparse.rs        # 容错 XML/XHTML 解析器（命名空间无关，供 OPF 与章节复用）
    ├─ css.rs             # 迷你 CSS 引擎：选择器/层叠/继承/单位/at 规则 + 两份内置基线样式
    ├─ html.rs            # 章节 XHTML → 排版块（Block）语义抽取，按 CSS 计算样式产出 Run/Block
@@ -135,16 +126,16 @@ F:\epubrust-target-033\release\epubrust.exe
 同一份二进制已复制到源码根目录，便于直接分发：
 
 ```
-output\EPUBRust\Epub Reader 0.3.3.exe              （10,901,504 字节，SHA256 44C867D4A296F49C32E37E58ED8B9833411AFE6952DD0ED92F91C43C1C4EC2C9，v0.3.3 本轮交付）
-output\EPUBRust\Epub Reader 0.3.3 (portable).zip   （约 12.8 MB，exe + README.md + pdfium.dll + tools\ 全套，解压即用；精确 SHA256 见 UPDATE_0.3.3.md）
+output\EPUBRust\Epub Reader 0.3.4.exe              （v0.3.4 本轮交付，单个 exe，无任何外部组件；精确大小与 SHA256 见 UPDATE_0.3.4.md）
+output\EPUBRust\Epub Reader 0.3.3.exe              （10,901,504 字节，SHA256 44C867D4A296F49C32E37E58ED8B9833411AFE6952DD0ED92F91C43C1C4EC2C9，旧版保留）
 output\EPUBRust\Epub Reader 0.3.2.exe              （10,429,952 字节，SHA256 7AC4448A4D7B74F4C6709443F01744DFB84055DDD2E3E4AE6D67925F477C56CD，旧版保留）
 output\EPUBRust\Epub Reader 0.3.1.exe              （10,652,160 字节，SHA256 B4FB617050040761AB6AF881D01779B923BADF8C0C63434F634966093D0405B5，旧版保留）
 output\EPUBRust\UPDATE_0.3.3.md                    （v0.3.3 更新说明：六项需求、验证结果、交付清单与升级须知）
 ```
 
-内嵌版本资源（`assets\app.rc`，由 `build.rs` 调 `windres` 编译并链接）：`FileVersion = 0.3.3.0`、`ProductVersion = 0.3.3.0`、`ProductName = Epub Reader`。
+内嵌版本资源（`assets\app.rc`，由 `build.rs` 调 `windres` 编译并链接）：`FileVersion = 0.3.4.0`、`ProductVersion = 0.3.4.0`、`ProductName = Epub Reader`。
 
-> v0.3.2 起 exe 之外还有运行时依赖：PDF 需要同目录 `pdfium.dll`，DjVu 需要 `tools\ddjvu.exe` 及其配套 DLL（见 4.6 节）。只发单个 exe 时 PDF / DjVu 会给出中文缺组件提示，其它 18 种格式不受影响。
+> v0.3.4 起**没有运行时依赖**：exe 之外不需要任何 dll / exe / 子目录，拷一个文件就能跑。v0.3.2 / v0.3.3 时代的 `pdfium.dll` 与 `tools\` 目录已不再需要（PDF / DjVu 支持已取消，见 4.5）。
 v0.3.0、v0.2.1 与更早的交付二进制 `output\EPUBRust\Epub Reader 0.3.0.exe`（10,141,696 字节）、`output\EPUBRust\Epub Reader.exe`（9,330,688 字节）、`output\EPUBRust\EPUBRust.exe`（9,204,736 字节）保留未删除，可与新 exe 并存对照。
 
 > 注意：`cargo build --release` 首次编译约 6 分半（egui/eframe/image 等依赖），之后增量编译数十秒。
@@ -153,15 +144,14 @@ v0.3.0、v0.2.1 与更早的交付二进制 `output\EPUBRust\Epub Reader 0.3.0.e
 
 ## 4. 运行与使用
 
-**双击 `Epub Reader 0.3.3.exe` 即可运行**（PDF / DjVu 需同目录的 `pdfium.dll` 与 `tools\` 目录；直接解压 `Epub Reader 0.3.3 (portable).zip` 即为完整包）：无需安装、无需命令行，首次运行会在 `%APPDATA%\EPUBRust\` 自动生成配置文件。若希望启动时直接打开某一本书，可把电子书（或它的 `.lnk` 快捷方式）拖到窗口，或使用下面的命令行方式。若想让它成为 `.epub` 的默认打开程序，在「设置 → 文件关联」点一下即可（见 4.11）。
+**双击 `Epub Reader 0.3.4.exe` 即可运行**（单个 exe，无外部组件）：无需安装、无需命令行，首次运行会在 `%APPDATA%\EPUBRust\` 自动生成配置文件。若希望启动时直接打开某一本书，可把电子书（或它的 `.lnk` 快捷方式）拖到窗口，或使用下面的命令行方式。若想让它成为 `.epub` 的默认打开程序，在「设置 → 文件关联」点一下即可（见 4.11）。
 
 ```powershell
 .\epubrust.exe                            # 无参数：自动恢复上次阅读的书，否则显示欢迎页
-.\epubrust.exe "D:\books\某本书.epub"      # 直接打开指定文件（任意受支持格式）
+.\epubrust.exe "D:\books\某本书.mobi"      # 直接打开指定文件（epub / txt / mobi / azw3）
 .\epubrust.exe "D:\books\某本书.lnk"       # 直接打开快捷方式（解析真实目标后按目标格式打开）
 .\epubrust.exe --formats                  # 打印当前支持的扩展名清单
 .\epubrust.exe --selftest book.epub       # 无窗口自检，输出报告并写 selftest.txt
-.\epubrust.exe --render-page a.pdf 0 out.png   # 调试：把 PDF / DjVu 第 1 页渲染成 PNG（页码从 0 起），核对首屏是否非空白
 .\epubrust.exe --help                     # 命令行帮助
 ```
 
@@ -236,71 +226,28 @@ v0.3.0、v0.2.1 与更早的交付二进制 `output\EPUBRust\Epub Reader 0.3.0.e
 
 ---
 
-### 4.5 支持的格式与 `.lnk` 快捷方式（v0.3.0 起，v0.3.1 扩充 XPS / CHM / DOC，v0.3.2 扩充 PDF / DjVu）
+### 4.5 支持的格式与 `.lnk` 快捷方式（v0.3.4 起收敛为四种）
 
 | 扩展名 | 格式 | 解析实现 | 目录 | 关键处理 |
 | --- | --- | --- | --- | --- |
-| `epub` | EPUB 2 / 3 | 既有 epub 模块（zip → container.xml → OPF） | 有（nav / ncx） | 原有行为不变，未回退 |
-| `txt` | 纯文本 | `formats/plain.rs` | 有（章节标题行） | BOM / UTF-16 / UTF-8 / GB18030 编码自动识别；按「第 X 章 / 卷」等标题行切章，空行分段 |
-| `rtf` | RTF | `formats/plain.rs` | 有（章节标题行） | 控制字与分组跳过，`\'hh` 与 `\uN` 转义还原，取正文后走与 TXT 相同的切章 / 分段 |
-| `htm` / `html` | HTML | `formats/htmlbook.rs` | 有（h1–h3） | 复用容错 HTML/XML 解析与 CSS 引擎，标题层级生成目录，图片按相对路径懒加载 |
-| `fb2` | FictionBook 2 | `formats/fb.rs` | 有（`<section><title>`） | 读 `<description>` 元数据与 coverpage，正文按 section 切章 |
-| `fb3` | FictionBook 3 | `formats/fb.rs` | 有 | FB3 命名空间元素归一化后复用 FB2 的块抽取 |
-| `odt` | OpenDocument Text | `formats/odt.rs` | 有（标题样式） | zip 容器内 `content.xml` 抽取；`style.xml` 的标题/强调样式映射到 Block 层级 |
-| `pdb` | PalmDoc | `formats/palm.rs` | 有（文档标题 1 条） | PDB 记录表解析 + PalmDoc 解压（RLE / 无压缩），按记录拼正文 |
-| `mobi` | Mobipocket | `formats/palm.rs` | 有（目录记录） | PalmDoc / HUFF-CDIC 解压，EXTH 元数据与 NCX 索引取目录，HTML 片段走块抽取 |
-| `azw3` | KF8 | `formats/palm.rs` | 有（NCX / FDST） | KF8 头与 FDST 分节解析，取 KF8 部分正文；仅实现读取子集，见第 8 节 |
-| `cbz` | 漫画（zip） | `formats/comic.rs` | 无 | 图片按文件名自然排序逐张成页，等比适配版心 |
-| `cbt` | 漫画（tar） | `formats/comic.rs` | 无 | tar 条目枚举后同上 |
-| `cb7` | 漫画（7z） | `formats/comic.rs` | 无 | 7z（LZMA / LZMA2 / Copy）解包后同上 |
-| `xps` / `oxps` | XPS / OpenXPS | `formats/xps.rs` | 有（每页首行标题） | ZIP/OPC 容器，读 `FixedDocumentSequence.fdseq` → `Documents/1/Pages/*.fpage`；`<Glyphs>` 的 `Unicode` 与 `UnicodeString` 两种写法都认，`Origin` 与 `OriginX/OriginY` 都认，还原 `RenderTransform` 的等比缩放后按坐标把 Glyphs 拼回「行 → 段落」，行首字号明显大于正文的行升级为标题；`ImageBrush` 的 `ImageSource` 作为页内图片懒加载 |
-| `chm` | Compiled HTML Help | `formats/chm.rs` | 有（内部 HTML 的 h1–h3 或 sitemap） | ITSF 容器解包（含 LZX 解压）后取内部 HTML 资源，按 `hhc` / `hhk` / 默认页确定阅读顺序与目录，正文直接复用现有 HTML 管线 |
-| `doc` | Word 97-2003（CFB） | `formats/doc.rs` | 有（大纲级别段落） | 复合文档（CFB）读 `WordDocument` 流与 `0Table/1Table`，FIB 定位正文偏移，CLX 分片表还原文本；段落与换行、基本标题层级（`outlineLevel` / 大字号短行）映射到 Block，粗体、斜体、字号能取到就映射成行内样式，取不到降级为纯段落 |
-| `pdf` | PDF | `formats/pdf.rs`（**运行时加载 `pdfium.dll`**，不编译期链接） | 有（每页一条） | 通过 `libloading` 动态取 `FPDF_*` 符号，逐页渲染成 BGRA 位图再转 RGBA PNG，按目标宽度 1100 px 等比缩放（单页像素上限 2400 万），复用漫画/图片页同一条 Block 管线；dll 查找顺序为环境变量 `EPUBRUST_PDFIUM_DLL` → 程序目录 `pdfium.dll` → 当前工作目录 |
-| `djvu` / `djv` | DjVu | `formats/djvu.rs`（**调外部 `ddjvu.exe`**） | 有（每页一条） | 先按 IFF 结构（`AT&T` 前缀 → `FORM:DJVM` 顶层 chunk 计数，或单页 `FORM:DJVU`）读出页数，再对每页调用 `ddjvu -format=ppm -size=1100x40000 -page=N <文件> -` 取 PPM（P5/P6 都解析）转 RGBA PNG；exe 查找顺序为环境变量 `EPUBRUST_DDJVU_EXE` → 程序目录 `tools\ddjvu.exe` → 程序目录 `ddjvu.exe` → 当前工作目录 |
-| `.lnk` | Windows 快捷方式 | `lnk.rs` | 跟随目标 | 纯 Rust 解析 Shell Link 二进制（`LinkTargetIDList` / `LinkInfo` / `CommonPathSuffix` / 相对路径 + 环境变量），解析到真实目标后按目标扩展名走同一打开链路 |
+| `epub` | EPUB 2 / 3 | `epub.rs`（zip → container.xml → OPF） | 有（nav / ncx，支持多级） | 原有行为不变 |
+| `txt` | 纯文本 | `formats/plain.rs` | 有（章节标题行，平铺一级） | BOM / UTF-16 / UTF-8 / GB18030 编码自动识别；按「第 X 章 / 卷 / 回」等标题行切章，空行分段；标题行允许「第 3 章」这类带空格写法，英文 `CHAPTER I.` 末尾句号不再被误判成正文句子 |
+| `mobi` | Mobipocket 6 / 7 | `formats/palm.rs` | 有（章节标题行，平铺一级） | PDB 记录表按「n 条记录、无结尾哨兵」正确解析后拼接 PalmDoc 解压文本，剥离 HTML 片段后走与 TXT 相同的切章；DRM 加密文件给明确中文提示 |
+| `azw3` | KF8 | `formats/palm.rs` | 有（章节标题行，平铺一级） | KF8 的 skeleton + fragment 正文拼成完整文本流后同样按标题行切章，与 MOBI6 的目录形态保持一致 |
+| `.lnk` | Windows 快捷方式 | `lnk.rs` | 跟随目标 | 纯 Rust 解析 Shell Link 二进制，解析到真实目标后按目标扩展名走同一打开链路 |
+
+**已取消的格式（v0.3.4）**：PDF、DjVu、XPS、CHM、DOC、FB2 / FB3、ODT、RTF、HTML、CBZ / CBT / CB7、PDB 一律不再支持，打开时状态栏直接给中文提示「0.3.4 起已取消 X 格式支持，现在只支持 epub / txt / mobi / azw3。」。取消这些格式换来的是**零外部组件 + 单文件发布**：exe 内不再有 `pdfium.dll` 动态加载、也不再调用 `ddjvu.exe`。
 
 `.lnk` 覆盖两条入口，均在 `Book::open` 之前完成展开：
 
 1. **命令行**：`epubrust.exe "D:\某本书.lnk"`；启动时恢复的 `last_book` 若为 `.lnk` 同样展开。
 2. **拖拽**：资源管理器把 `.lnk` 拖到窗口 → `handle_dropped` → `pick_book_from_drop` 判定时即展开目标，命中后交由 `open_path` 打开。
 
-所有新增格式统一产出排版 Block 管线可消费的章节，因此分页、双栏、5 套主题、快捷键、目录侧栏、阅读进度、位置记忆（`settings.json` 的 `positions`）全部自动复用，无需格式特判。
-
-PDF 与 DjVu 是**页面图像型**格式：`pdf.rs` / `djvu.rs` 把每一页渲染成一张 PNG，挂到与漫画（CBZ/CBT/CB7）完全相同的图片页章节上，因此翻页、双栏同屏、主题、进度、位置记忆同样自动生效，只是在页面上不能选中文字。
+**目录层级约定**：TXT / MOBI / AZW3 只有一种层级语义（章节是平级的），生成的 `TocEntry` 全部是顶层节点，不再出现「第 1 部分、空一格的第 2 部分、空两格的第 3 部分」这类斜形缩进。多级缩进只用于 EPUB 自己的 nav / ncx 层级。
 
 ---
 
-### 4.6 PDF / DjVu 的外部组件（v0.3.2）
-
-这两种格式不把渲染栈编进 exe，而是运行时找外部组件，缺失时只给中文提示、不影响其它 18 种格式：
-
-| 格式 | 需要的组件 | 放置位置 / 指定方式 | 缺失时的行为 |
-| --- | --- | --- | --- |
-| `pdf` | `pdfium.dll`（Windows x64 版，约 7.9 MB） | ① 与本程序同目录的 `pdfium.dll`（随包分发）；② 程序目录 `tools\pdfium.dll`；③ 环境变量 `EPUBRUST_PDFIUM_DLL` 指向的绝对路径；④ 当前工作目录 | 打开 PDF 时提示「未找到 pdfium.dll」，并写明上述四种放置方式；程序不崩溃，其它格式照常可用 |
-| `djvu` / `djv` | `ddjvu.exe`（DjVuLibre 3.5.x 的命令行解码器，约 130 KB） | ① 程序目录 `tools\ddjvu.exe`（随包分发）；② 程序目录 `ddjvu.exe`；③ 环境变量 `EPUBRUST_DDJVU_EXE` 指向的绝对路径；④ 当前工作目录 `tools\ddjvu.exe` | 打开 DjVu 时提示「未找到 ddjvu.exe」，并给出 DjVuLibre 官网 <https://djvu.sourceforge.net/> 的获取方式 |
-
-随包目录结构：
-
-```
-Epub Reader 0.3.3.exe
-README.md                         # 本文档（随包分发）
-pdfium.dll                        # PDF 渲染引擎（Windows x64）
-tools\ddjvu.exe                  # DjVu 解码器（DjVuLibre 3.5.x）
-tools\libdjvulibre-21.dll         # ↓ ddjvu.exe 的配套 DLL，必须与它同目录
-tools\libjpeg-8.dll  tools\libtiff-6.dll  tools\libwebp-7.dll
-tools\libLerc.dll  tools\liblzma-5.dll  tools\libzstd.dll  tools\zlib1.dll
-tools\libdeflate.dll  tools\libjbig-0.dll  tools\libsharpyuv-0.dll
-tools\libgcc_s_seh-1.dll  tools\libstdc++-6.dll  tools\libwinpthread-1.dll
-```
-
-`ddjvu.exe` 依赖 DjVuLibre 运行库：**只拷 `ddjvu.exe` 而不带这些 DLL，渲染时会提示「ddjvu.exe 缺少配套 DLL」**（Windows 状态码 0xC0000135）；DLL 与 exe 同目录即可，无需安装系统环境。
-
-自检（第 6.10 节）会实际调用这两个组件渲染真实 PDF / DjVu 文件，缺失组件时该两项判失败并给出明确原因，不会静默跳过。
-
----
-
-### 4.7 统一设置窗口（v0.3.3）
+### 4.6 统一设置窗口（v0.3.3）
 
 入口：工具栏「设置」按钮或 `Ctrl+,`。窗口内所有控件先改本地副本，**关闭窗口时统一比对并落地**：涉及排版的项改动后按当前位置重排（`reflow_keep_position`），纯显示项立即生效。
 
@@ -318,7 +265,7 @@ tools\libgcc_s_seh-1.dll  tools\libstdc++-6.dll  tools\libwinpthread-1.dll
 | 文件关联 | 当前状态、设为 EPUB 默认打开程序、移除关联 | 注册表 HKCU（见 4.11） | 未接管 |
 | 其他 | 恢复默认设置 | 重置为出厂默认并重排 | — |
 
-### 4.8 翻页方式与阅读位置记忆（v0.3.3）
+### 4.7 翻页方式与阅读位置记忆（v0.3.3）
 
 | 翻页方式 | 翻页行为 | 位置记忆 |
 | --- | --- | --- |
@@ -328,13 +275,13 @@ tools\libgcc_s_seh-1.dll  tools\libstdc++-6.dll  tools\libwinpthread-1.dll
 - 位置在翻页、跳转、切样式、退出时写入 `settings.json` 的 `positions`，按书籍绝对路径（`.lnk` 按其真实目标）为键，最多保留 200 本。
 - 老版本配置里的位置条目没有 `progress` 字段，读取时按 0 兼容，不会丢位置。
 
-### 4.9 正文插图放大浮层（v0.3.3）
+### 4.8 正文插图放大浮层（v0.3.3）
 
 - **左键单击**正文中的图片：整窗半透明黑幕 + 居中放大显示原图，底部标注「宽 × 高 像素 · 左键任意处或 Esc 关闭 · 右键图片可复制原图」。
 - 关闭方式：左键点击任意位置、`Esc`（优先级高于关闭搜索 / 样式 / 帮助 / 最近 / 沉浸 / 全屏），或右键单击。
 - 浮层期间该图片纹理加入保护集，不会被缓存淘汰；若纹理尚未解码完成，显示「图片正在解码，请稍候…」并每 200 ms 唤醒一次重绘。
 
-### 4.10 在线更新（v0.3.3）
+### 4.9 在线更新（v0.3.3）
 
 | 项 | 说明 |
 | --- | --- |
@@ -344,7 +291,7 @@ tools\libgcc_s_seh-1.dll  tools\libstdc++-6.dll  tools\libwinpthread-1.dll
 | 结果呈现 | 设置窗口内显示当前版本 / 远程最新版本 / 状态（已是最新、有新版本、查询失败原因）；有新版本时右下角弹出提示条（查看 / 忽略） |
 | 备用下载 | GitHub 不可达时，蓝奏云下载页按钮打开 `lanzou_url`（可在设置里填写自己的分享地址） |
 
-### 4.11 设为 EPUB 默认打开程序（v0.3.3）
+### 4.10 设为 EPUB 默认打开程序（v0.3.3）
 
 | 项 | 说明 |
 | --- | --- |
@@ -451,6 +398,8 @@ tools\libgcc_s_seh-1.dll  tools\libstdc++-6.dll  tools\libwinpthread-1.dll
 ---
 
 ## 6. 自测结果
+
+> 说明：6.1–6.11 是各历史版本当时的实测记录，其中的项数、格式清单与外部组件说明反映当时状态；v0.3.4 的当前结果见 6.12。
 
 ### 6.1 无窗口自检（`--selftest`）
 
@@ -880,7 +829,7 @@ cargo build --release（gnu，CARGO_TARGET_DIR=temp\target） → Finished in 1m
 
 **本轮改动文件**：`src/formats/xps.rs`（`Unicode`/`UnicodeString` 双写兼容、`Origin`/`OriginX`+`OriginY` 双写兼容、新增 `render_transform()` 还原缩放与平移）、`README.md`（版本、格式表、6.9 实测、已知限制）。`Cargo.toml`、`assets\app.rc`、`src/formats/chm.rs`、`src/formats/doc.rs` 在上一轮已是 0.3.1，本轮未再改动。
 
-### 6.10 PDF / DjVu 交付实测（v0.3.2）
+### 6.10 PDF / DjVu 交付实测（v0.3.2，历史记录；v0.3.4 已取消该能力）
 
 **构建**：`cargo +stable-x86_64-pc-windows-gnu build --release --offline`，PATH 前置 `C:\msys64\mingw64\bin`，`CARGO_TARGET_DIR` 指向 `%USERPROFILE%\epubrust-target`，**不设置 `DLLTOOL`**（显式设置反而会让 `parking_lot_core` 的 raw-dylib import lib 报 `os error 1006`）→ `Finished release profile [optimized] target(s) in 1m 59s`，0 条 error（34 条 warning 为 egui 弃用提示等既有告警）。
 
@@ -953,6 +902,37 @@ v0.3.1 / v0.3.0 / v0.2.1 / 无版本号的旧 exe 全部原样保留，未被覆
 **实测发现并修复的缺陷**：`Esc` 关闭图片放大浮层不生效——`shortcuts.rs` 已把 `Esc` 映射为 `Action::Escape`，但 `app.rs` 的 `Action::Escape` 分支只处理搜索 / 样式 / 帮助 / 最近 / 沉浸 / 全屏，未优先关闭浮层。修复方式：在该分支最前面插入 `zoom_img` 判断，关闭浮层并复位 `zoom_click_seen`，避免下一次点击被误吞。
 
 **本轮新增/改动文件**：`src/update.rs`、`src/assoc.rs`（新增）、`src/settings.rs`（`page_mode` / `auto_hide_bar` / `auto_update` / `lanzou_url` / `last_update_check` / `Position.progress`）、`src/css.rs`（`Mode::Duokan` + `DUOKAN_CSS` + 选择器与单位换算修复）、`src/app.rs`（设置窗口、滚动渲染、图片放大浮层、更新按钮、`Action::Escape` 优先级）、`src/shortcuts.rs`（`Ctrl+Shift+1–5`、`Ctrl+,`、帮助表）、`src/main.rs`（模块注册 + `--assoc-*`）、`Cargo.toml`（0.3.3）、`assets\app.rc`（0,3,3,0）、`README.md`。
+
+---
+
+### 6.12 v0.3.4 实测（MOBI / AZW3 修复、TXT 目录修复、格式收敛与单文件发布）
+
+**构建**：GNU 工具链 `stable-x86_64-pc-windows-gnu`，`cargo build --release --bin epubrust`，耗时约 5 分 50 秒，0 error（仅剩若干 unused warning）。
+
+| 交付物 | 大小 | SHA256 |
+| --- | --- | --- |
+| `Epub Reader 0.3.4.exe` | 9,683,968 B（9.2 MB，比 0.3.3 的 10.9 MB 更小） | `E009FC8AB7C0E535FB6D16364D8C6FBC862D9B648D33C008142E5B46F9116F94` |
+
+**单个 exe 验证**：`--formats` 输出仅 `.epub / .txt / .mobi / .azw3 / .lnk`；exe 所在目录不含任何 dll 或 `tools\` 子目录，仍可正常打开全部四种格式，说明运行时零外部依赖。
+
+**真实书验证**（Project Gutenberg《Pride and Prejudice》，Release 二进制）：
+
+| 文件 | 结果 | 目录 | 说明 |
+| --- | --- | --- | --- |
+| `pg1342.mobi`（540,013 B） | OK 打开成功，62.0 ms | 62 条，全部 `[0]` | 卷首 + Chapter 1…61，正文预览正常 |
+| `pg1342.azw3`（26,420,722 B） | OK 打开成功，303.3 ms | 75 条，全部 `[0]` | 卷首 + Chapter I. / CHAPTER II. …，正文预览正常 |
+
+修复前后对比：修复前两个文件都在 `--open` 阶段直接报「PDB 记录偏移顺序异常，文件可能已损坏。」，根因是 PDB 记录表被按 `78 + 8*(n+1)` 解析（多算了一个结尾哨兵），使记录起点整体后移，随后把正文首字节读成 `compression` / `encryption`，误判为「DRM 加密」或偏移逆序。改为按 `78 + 8*n` 读 n 项并自行补 `bytes.len()` 作最后记录终点后，偏移与 `rec0` 头恢复正确，两本书均可打开。
+
+**TXT 目录斜形验证**：构造含「第 1 部分 / 第 1 章」混合层级的 2,616 B 测试文件，打开后目录 15 条**全部为 `[0]`**，不再出现「第一部分空一格、第二部分空两格」的斜形阶梯；根因是 `formats::toc_entries` 的递归终止条件写成 `if lv < level && !out.is_empty()`，导致同层条目被当作上一层条目的子节点逐级嵌套，改为 `if lv < level` 后同层平铺。
+
+**取消格式验证**：`--open samples\real-sample.pdf` → 「0.3.4 起已取消 PDF 格式支持，现在只支持 epub / txt / mobi / azw3。」；`--open samples\real-sample.djvu` → 同句式 DJVU 提示；程序不崩溃、不误开。
+
+**自检**：`Epub Reader 0.3.4.exe --selftest samples\sample-zh.epub` → **总计 88 项，通过 88，失败 0**，耗时 234 ms。其中 0.3.4 专段：支持格式清单 4 种 + `.lnk`、AZW / KFX / LIT 中文原因、样本生成 4 个 [TXT MOBI AZW3 LNK]、四种格式与 `.lnk` 打开与阅读、`.lnk` 与直接打开结果逐字一致、未支持扩展名中文提示，全部 PASS。
+
+**单元测试**：`cargo test` → 48 passed / 0 failed，新增 6 项针对本轮缺陷的回归用例——`flat_levels_do_not_nest`、`nested_levels_keep_hierarchy`、`toc_starting_at_second_level_is_not_nested_under_ghost`（目录层级）、`english_chapter_with_period_is_heading`、`flat_chinese_toc_is_flat`、`empty_section_is_skipped`（TXT 切章）。
+
+**本轮改动文件**：`src/formats/palm.rs`（PDB 记录表项数与哨兵偏移修正、`strip_markup` 改为标签扫描式块级换行、AZW3 复用标题行切章、空章与重复标题跳过）、`src/formats/plain.rs`（英文标题末尾句号、带空格中文序号、空章跳过、无有效章节时回退分块）、`src/formats/mod.rs`（`toc_entries` 终止条件与首层基准修正、模块收敛为 `palm` / `plain`）、`src/book.rs`（`SUPPORTED_EXTS` 收敛、`Lazy` 去掉 SevenZ / Pdf / Djvu、`Book::open` 对已取消格式给中文提示、`sniff` 只认 `BOOKMOBI`）、`src/app.rs`（打开对话框过滤器）、`src/samples.rs`（样本生成收敛为 4 个）、`src/selftest.rs`（自检清单收敛、`open_probe`）、`src/main.rs`（`--open` 入口、移除 `--render-page`）、`Cargo.toml`（0.3.4、删除 `sevenz-rust` / `libchm` / `cfb` / `libloading`）、`assets/app.rc`（0.3.4.0）、`README.md`、`UPDATE_0.3.4.md`。
 
 ---
 
@@ -1039,20 +1019,12 @@ $env:EPUBRUST_BENCH = "1"       # 打开后在 stderr 打印阶段耗时
 12. **排版缓存**：只保留当前章的排版结果；切章、改字号/行距/栏数/主题/切换样式模式/改样式微调都会触发后台重排，前后章节不做预排版。
 13. **内存基线**：受系统 CJK 字体影响，空载工作集约 125 MB（其中三款系统字体常驻约 44 MB）；实测数据见第 7 节与 `perf/perf-log.md`。
 14. **拖放与权限**：程序以管理员身份运行时，Windows UIPI 会阻止来自资源管理器（普通权限进程）的拖放，这是系统层面限制，程序无法绕过；此时状态栏会提示改用 `Ctrl+O`。拖放相关链路由自检第 36–40 项覆盖，真实鼠标拖放需在非管理员权限下人工验证。
-15. **新增格式的覆盖边界（v0.3.0 起，v0.3.1 / v0.3.2 扩充）**：17 种为纯 Rust 实现、无外部解码器，PDF / DjVu 依赖外部渲染组件（见 4.6 节），均按常见结构落地，不是完整规范实现——
-    - `mobi` / `azw3`：支持 PalmDoc 与 HUFF-CDIC 解压、EXTH 元数据、NCX 目录；**不支持 DRM（加密书会给出解密失败提示）**，`azw3` 只取 KF8 分节的正文，KF8 的内嵌字体与 `frag`/`skeleton` 复杂拼接未完整实现，个别商业书的排版细节可能丢失。
-    - `pdb`：按 PalmDoc 处理，仅支持文本型 PDB（不是 TealDoc / iSilo 等其他 PDB 变体）。
-    - `odt`：只抽取 `content.xml` 的正文与标题层级，脚注、批注、文本框、复杂表格样式不还原。
-    - `rtf`：不支持图片、表格、域代码与对象嵌入，只还原文字与段落。
-    - `cbz` / `cbt` / `cb7`：只支持图片页，不做右到左阅读、跨页拼接、自动裁边与放大镜；`cb7` 的 7z 解码为自实现的 LZMA / LZMA2 / Copy 子集，极端字典参数或加密压缩包会提示不支持。
-    - `txt`：编码识别覆盖 BOM / UTF-8 / UTF-16 / GB18030，其余单字节编码（如 Big5）可能乱码；章节按「第 X 章 / 卷 / 部」等标题行推断，非该命名的文本整篇为一章。
+15. **格式覆盖边界（v0.3.4 收敛为四种）**：`epub` / `txt` / `mobi` / `azw3` 全部纯 Rust 实现，无外部解码器——
+    - `mobi` / `azw3`：支持 PalmDoc 与 HUFF-CDIC 解压、EXTH 元数据；**不支持 DRM（加密书会给出解密失败提示）**。章节按正文里的标题行切分（与 TXT 同一套规则），`azw3` 的 KF8 `skeleton` / `fragment` 只做文本拼接，未做 CSS 与版式还原，个别商业书的排版细节可能丢失。
+    - `txt`：编码识别覆盖 BOM / UTF-8 / UTF-16 / GB18030，其余单字节编码（如 Big5）可能乱码；章节按「第 X 章 / 卷 / 部 / 回」等标题行推断，非该命名的文本按约 6000 字分块。
     - `.lnk`：解析 Shell Link 二进制（IDList / LinkInfo / 相对路径 / 环境变量）；若快捷方式指向的目标已被移动或删除、或需要 UAC 提权的目标，会给出中文提示而不是崩溃。
-    - `xps` / `oxps`（v0.3.1）：按 OPC（ZIP）解 `FixedDocumentSequence.fdseq` → `Documents/*/Pages/*.fpage`，逐页抽取 `Glyphs` 文字与 `Path` 图片，一页一章，走现有 Block 排版。**兼容两种 Glyphs 写法**（手写样本的 `Unicode` 与 Word/XPS 驱动的 `UnicodeString`）、两种坐标写法（`Origin` 与 `OriginX`/`OriginY`）、并还原 `RenderTransform` 的平移与等比缩放。**边界**：不做真正的矢量排版，`Glyphs` 之外的绘制指令（`Canvas`/`PathGeometry` 组合、渐变、裁剪、`VisualBrush`）只取图片资源，不还原图形语义；不做字体 odttf 解密，字形宽度按 `AdvanceWidths` 与字号估算，个别长行可能出现列间距不均；`FlowDocument` 型 XPS 与含大量矢量图的图纸类 XPS 版式会明显简化。
-    - `chm`（v0.3.1）：按 ITSF 容器解包（自实现 `ITSF`/`ITSP`/`PMGL` 目录遍历 + `LZX` 解压，`#SYSTEM`、`#TOPICS`、`#URLTBL`、`#URLSTR` 取目录与主题），抽出内部 HTML 后交给既有 HTML 管线，能生成章节与目录。**边界**：`#WINDOWS` 窗口定义、索引页 `#IDXHDR`、二进制目录（`#ITBITS`）与 CHM 内嵌的 ActiveX / 脚本不处理；`LZX` 仅实现 CHM 常见的 32 KB 窗口位宽，异常压缩参数会提示不支持；部分旧版 CHM 的 GBK 编码正文靠 `#SYSTEM` 代码页判定，判定失败时可能出现少量乱码。
-    - `doc`（v0.3.1）：Word 97-2003 复合文档（`cfb` crate 解 `WordDocument` + `0Table`/`1Table` 流），按 `FIB` → `CLX` 片段表还原正文字符与段落属性，标题按大纲级别（`outlineLvl`）与"样式名 + 编号"启发式映射，粗体/斜体/字号取 `CHPX` 的行内属性。**边界**：表格只按行取文字（不做单元格网格）；图片、文本框、页眉页脚、脚注、域代码、修订痕迹不还原；`.doc` 里嵌入的 OLE 对象与宏一律跳过；`.docx`（OOXML）不受此路径影响，走的是 zip + XML 另一条实现。
-    - `pdf`（v0.3.2）：不做纯 Rust 解析，而是运行时加载 `pdfium.dll`（`libloading` 动态取符号，不编译期链接），逐页 `FPDF_RenderPageBitmap` 渲染成位图后按 1100 px 宽度等比缩放、转 PNG 挂到图片页管线；**目录为每页一条**（PDF 的章节书签树未解析）。**边界**：加密 / 需要口令的 PDF 会给出中文失败提示；不做文字层提取，页面上的文字不可选中、不可搜索（第 6 条搜索只对文本型格式生效）；页面的链接、注释、表单、`Optional Content` 图层不还原；单页渲染像素上限 2400 万，超大幅面图纸会按上限降采样。
-    - `djvu` / `djv`（v0.3.2）：不自带 JB2/IW44 解码器，调外部 DjVuLibre 的 `ddjvu.exe` 逐页转 PPM（`-format=ppm -size=1100x40000 -page=N`），P5/P6 均解析后转 PNG 进图片页管线；页数由 IFF 结构（`FORM:DJVM` 顶层 chunk 计数）直接读出，不额外调 exe。**边界**：不做隐藏文字层（OCR 文本）提取，同样不可选中 / 搜索；`ddjvu.exe` 缺失时给出中文提示与 DjVuLibre 官网；间接多页 DjVu（`FORM:DJVI` 引用共享字典）依赖 `ddjvu.exe` 自行解析，页数以 `ddjvu` 结果为准，个别异常文件可能页数与 IFF 计数不一致。
-16. **明确未实现（本轮范围外）**：`azw`（旧版 Mobipocket，未加密时可直接改名 `mobi` 打开）、`kfx`（Amazon 新容器，无公开规范）、`lit`（Microsoft Reader）。打开这三种扩展名（以及任何未支持格式）时会显示中文提示并列出当前支持的 20 种格式，不崩溃、不误开。PDF / DjVu 已在 v0.3.2 实现（依赖外部渲染组件，边界见上一条）。
+    - **已取消的格式**：PDF、DjVu、XPS、CHM、DOC、FB2 / FB3、ODT、RTF、HTML、CBZ / CBT / CB7、PDB 在 v0.3.4 全部移除（源码模块一并删除），打开时只给中文提示。取消这些格式的目的就是换取零外部组件与单文件发布。
+16. **明确未实现（本轮范围外）**：`azw`（旧版 Mobipocket，未加密时可直接改名 `mobi` 打开）、`kfx`（Amazon 新容器，无公开规范）、`lit`（Microsoft Reader）。打开这些扩展名（以及任何未支持格式）时会显示中文提示并列出当前支持的 4 种格式，不崩溃、不误开。PDF / DjVu 曾在 v0.3.2 / v0.3.3 支持，v0.3.4 已取消（历史实测见 6.10）。
 17. **交互与系统集成边界（v0.3.3）**：
     - **滚动翻页**：位置以章节内进度比例（0–1）记录，改字号 / 行距 / 窗口尺寸后比例会映射到不同分页，恢复位置可能有半屏以内偏差；滚动模式固定单栏，不再分左右两栏。
     - **图片放大浮层**：只做"原图居中放大 + 黑幕"，不支持放大缩小手势、旋转、多图连续浏览；超大图仍按降采样后的纹理显示。

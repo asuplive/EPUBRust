@@ -90,6 +90,18 @@ fn main() {
         std::process::exit(if img_ok { 0 } else { 1 });
     }
 
+    if let Some(i) = args.iter().position(|a| a == "--open") {
+        let target = args.get(i + 1).map(|s| s.trim_matches('"').to_string());
+        let code = match target {
+            Some(t) => selftest::open_probe(std::path::Path::new(&t)),
+            None => {
+                println!("用法: epubrust --open <file>");
+                2
+            }
+        };
+        std::process::exit(code);
+    }
+
     if let Some(i) = args.iter().position(|a| a == "--diag") {
         let target = args.get(i + 1).map(|s| s.trim_matches('"').to_string());
         let code = match target {
@@ -132,24 +144,6 @@ fn main() {
             Some(t) => selftest::imgmap(std::path::Path::new(&t)),
             None => {
                 println!("用法: epubrust --imgmap <file.epub>");
-                2
-            }
-        };
-        std::process::exit(code);
-    }
-
-    if let Some(i) = args.iter().position(|a| a == "--render-page") {
-        let file = args.get(i + 1).map(|s| s.trim_matches('"').to_string());
-        let idx = args.get(i + 2).and_then(|s| s.parse::<usize>().ok());
-        let out = args.get(i + 3).map(|s| s.trim_matches('"').to_string());
-        let code = match (file, idx, out) {
-            (Some(f), Some(n), Some(o)) => selftest::render_page_to(
-                std::path::Path::new(&f),
-                n,
-                std::path::Path::new(&o),
-            ),
-            _ => {
-                println!("用法: epubrust --render-page <file.pdf|file.djvu> <页码从 0 开始> <out.png>");
                 2
             }
         };
@@ -202,6 +196,7 @@ fn main() {
              epubrust [file]             打开指定文件（可拖入 .lnk 快捷方式）\n  \
              epubrust --formats          列出支持的格式\n  \
              epubrust --selftest <file>  无界面自检\n  \
+             epubrust --open <file>      打开单个文件并打印解析结果\n  \
              epubrust --fixed <file>     整页图文书的版式识别诊断\n  \
              epubrust --assoc-status     查看 .epub 文件关联状态\n  \
              epubrust --assoc-set        把 Epub Reader 设为 .epub 默认打开程序\n  \

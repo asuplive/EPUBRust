@@ -17,10 +17,10 @@ use crate::epub::{Epub, TocEntry};
 use crate::formats;
 
 /// 对话框 / 拖拽 / 命令行共同认可的扩展名（不含 `.lnk`，快捷方式单独处理）。
-pub const SUPPORTED_EXTS: &[&str] = &[
-    "epub", "txt", "rtf", "htm", "html", "fb2", "fb3", "odt", "pdb", "mobi", "azw3", "cbz", "cbt",
-    "cb7", "xps", "chm", "doc", "pdf", "djvu", "djv",
-];
+///
+/// 0.3.4 起收敛为 EPUB / TXT / MOBI / AZW3 四种：PDF、DjVu、漫画包、CHM、DOC、
+/// XPS、FB2/FB3/ODT/RTF/HTML 等一律不再支持，换来零外部组件、单文件发行。
+pub const SUPPORTED_EXTS: &[&str] = &["epub", "txt", "mobi", "azw3"];
 
 /// 明确「暂不支持」的电子书格式（避免用户拖进来只有一句“格式不对”）。
 const PENDING_EXTS: &[(&str, &str)] = &[
@@ -38,31 +38,20 @@ const PENDING_EXTS: &[(&str, &str)] = &[
     ),
 ];
 
-/// 惰性资源：漫画包动辄几百张图，全量驻留内存会撑爆进程，
-/// 所以只保留「路径 → 包内条目名」的映射，真正读取时按需解出并做有上限缓存。
+/// 惰性资源：只保留「路径 → 容器内条目名」的映射，真正读取时按需解出并做有上限缓存。
+///
+/// 0.3.4 起漫画包 / PDF / DjVu 已移除，SevenZ、Pdf、Djvu 三种惰性来源随之删除，
+/// 连带去掉 sevenz-rust / libloading 依赖。
+#[allow(dead_code)]
 pub enum Lazy {
     Zip {
         path: PathBuf,
         entries: HashMap<String, String>,
     },
-    SevenZ {
-        path: PathBuf,
-        entries: HashMap<String, String>,
-    },
-    /// CBT：tar 不压缩，直接记「数据偏移 + 长度」，读取时 seek 定位。
+    /// tar 不压缩，直接记「数据偏移 + 长度」，读取时 seek 定位。
     Tar {
         path: PathBuf,
         entries: HashMap<String, (u64, usize)>,
-    },
-    /// PDF：不预渲染，只记「资源键 → 页序号」，翻到该页时调 pdfium 渲染成 PNG。
-    Pdf {
-        path: PathBuf,
-        entries: HashMap<String, usize>,
-    },
-    /// DjVu：同样按需渲染，通过外部 ddjvu.exe 转 PPM 再编码 PNG。
-    Djvu {
-        path: PathBuf,
-        entries: HashMap<String, usize>,
     },
 }
 
@@ -86,37 +75,6 @@ impl Lazy {
                 let mut buf = vec![0u8; len];
                 f.read_exact(&mut buf).ok()?;
                 Some(buf)
-            }
-            Lazy::SevenZ { path, entries } => {
-                let name = entries.get(key)?;
-                let mut want = name.clone();
-                let mut got: Option<Vec<u8>> = None;
-                let mut sz = sevenz_rust::SevenZReader::open(path, sevenz_rust::Password::empty())
-                    .ok()?;
-                let _ = sz.for_each_entries(
-                    &mut |entry: &sevenz_rust::SevenZArchiveEntry,
-                          reader: &mut dyn std::io::Read|
-                          -> Result<bool, sevenz_rust::Error> {
-                        if entry.name() == want {
-                            let mut buf = Vec::new();
-                            std::io::Read::read_to_end(reader, &mut buf)?;
-                            got = Some(buf);
-                            Ok(false)
-                        } else {
-                            Ok(true)
-                        }
-                    },
-                );
-                let _ = &mut want;
-                got
-            }
-            Lazy::Pdf { path, entries } => {
-                let page = *entries.get(key)?;
-                formats::pdf::render_page(path, page).ok()
-            }
-            Lazy::Djvu { path, entries } => {
-                let page = *entries.get(key)?;
-                formats::djvu::render_page(path, page).ok()
             }
         }
     }
@@ -189,9 +147,15 @@ impl Book {
             .unwrap_or_default();
         match ext.as_str() {
             "epub" => Epub::open(&real).map(Book::Epub),
-            "txt" | "rtf" | "htm" | "html" | "fb2" | "fb3" | "odt" | "pdb" | "mobi" | "azw3"
-            | "cbz" | "cbt" | "cb7" | "xps" | "chm" | "doc" | "pdf" | "djvu" | "djv" => {
-                formats::open(&real, &ext).map(Book::Flat)
+            "txt" | "mobi" | "azw3" => formats::open(&real, &ext).map(Book::Flat),
+            // 旧版支持过、现已移除的格式：给出明确说明，而不是笼统的“格式不对”
+            "pdf" | "djvu" | "djv" | "xps" | "chm" | "doc" | "cbz" | "cbt" | "cb7" | "fb2"
+            | "fb3" | "odt" | "rtf" | "htm" | "html" | "pdb" => {
+                return Err(format!(
+                    "0.3.4 起已取消 {} 格式支持，现在只支持 {}。",
+                    ext.to_uppercase(),
+                    SUPPORTED_EXTS.join(" / ")
+                ))
             }
             "lnk" => {
                 // resolve 已展开，理论上到不了这里
@@ -325,37 +289,8 @@ fn sniff(path: &Path) -> Option<&'static str> {
         let n = std::io::Read::read(&mut f, &mut buf).ok()?;
         buf[..n].to_vec()
     };
-    if head.starts_with(b"PK\x03\x04") {
-        return Some("cbz");
-    }
     if head.starts_with(b"BOOKMOBI") || head.len() >= 68 && &head[60..68] == b"BOOKMOBI" {
         return Some("mobi");
-    }
-    if head.starts_with(b"7z\xBC\xAF\x27\x1C") {
-        return Some("cb7");
-    }
-    if head.starts_with("<?xml".as_bytes()) {
-        return Some("fb2");
-    }
-    // PDF 规范要求文件头为 "%PDF-"（个别生成器前面会垫少量垃圾字节，这里只认文件开头）
-    if head.starts_with(b"%PDF-") {
-        return Some("pdf");
-    }
-    // DjVu 是 IFF 容器：`AT&T` + `FORM` + 长度 + `DJVU`/`DJVM`；`AT&T` 前缀可省略
-    let iff = if head.starts_with(b"AT&T") {
-        Some(4usize)
-    } else if head.starts_with(b"FORM") {
-        Some(0usize)
-    } else {
-        None
-    };
-    if let Some(at) = iff {
-        if head.len() >= at + 12
-            && &head[at..at + 4] == b"FORM"
-            && matches!(&head[at + 8..at + 12], b"DJVU" | b"DJVM" | b"DJVI")
-        {
-            return Some("djvu");
-        }
     }
     None
 }

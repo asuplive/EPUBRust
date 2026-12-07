@@ -2139,20 +2139,17 @@ fn sample_dir() -> std::path::PathBuf {
 /// 和阅读器实际打开时是同一条路径，只是把渲染换成了单/双栏各排一次。
 fn multi_format(r: &mut Report, ctx: &egui::Context) {
     r.line("");
-    r.line("== 多格式阅读与 .lnk 快捷方式（0.3.2） ==");
+    r.line("== 四种格式阅读与 .lnk 快捷方式（0.3.4） ==");
 
     // ---------- 5.1 支持格式清单 ----------
-    let want = [
-        "epub", "txt", "rtf", "html", "htm", "fb2", "fb3", "odt", "pdb", "mobi", "azw3", "cbz",
-        "cbt", "cb7", "xps", "chm", "doc", "pdf", "djvu", "djv",
-    ];
+    let want = ["epub", "txt", "mobi", "azw3"];
     let missing: Vec<&str> = want
         .iter()
         .copied()
         .filter(|e| !crate::book::SUPPORTED_EXTS.contains(e))
         .collect();
     r.check(
-        "支持格式清单（20 种 + .lnk）",
+        "支持格式清单（4 种 + .lnk）",
         missing.is_empty(),
         if missing.is_empty() {
             format!("{} 个扩展名全部在册", want.len())
@@ -2187,8 +2184,8 @@ fn multi_format(r: &mut Report, ctx: &egui::Context) {
     let gen_ms = t.elapsed().as_secs_f64() * 1000.0;
     let labels: Vec<&str> = samples.iter().map(|s| s.label).collect();
     r.check(
-        "新增格式真实样本生成",
-        samples.len() >= 18,
+        "支持格式真实样本生成",
+        samples.len() >= 4,
         format!(
             "{:.1} ms，{} 个样本 [{}] → {}",
             gen_ms,
@@ -2246,16 +2243,11 @@ fn multi_format(r: &mut Report, ctx: &egui::Context) {
         if !ok {
             all_ok = false;
         }
-        let expect_comic = matches!(s.label, "CBZ" | "CBT" | "CB7");
-        let comic_ok = !expect_comic || spine_n >= 3;
-        if !comic_ok {
-            all_ok = false;
-        }
         r.check(
             &format!("{} 打开与阅读", s.label),
-            ok && comic_ok,
+            ok,
             format!(
-                "{:.1} ms，格式 {}，书名《{}》，章节 {}，目录 {} 条，首章「{}」{} 块，单栏 {} 页 / 双栏 {} 页{}",
+                "{:.1} ms，格式 {}，书名《{}》，章节 {}，目录 {} 条，首章「{}」{} 块，单栏 {} 页 / 双栏 {} 页",
                 open_ms,
                 format,
                 title,
@@ -2264,17 +2256,12 @@ fn multi_format(r: &mut Report, ctx: &egui::Context) {
                 ctitle,
                 blocks,
                 d1.pages.len(),
-                d2.pages.len(),
-                if expect_comic {
-                    format!("，漫画页序 {}", if comic_ok { "正确" } else { "异常" })
-                } else {
-                    String::new()
-                }
+                d2.pages.len()
             ),
         );
     }
     r.check(
-        "新增格式全部可打开并排版",
+        "支持格式全部可打开并排版",
         all_ok,
         format!(
             "{} 个样本，累计单/双栏 {} 页",
@@ -3227,37 +3214,70 @@ fn finish(r: Report) -> i32 {
     if r.fails == 0 { 0 } else { 1 }
 }
 
-/// 调试用：把 PDF / DjVu 的某一页渲染结果导出成 PNG，便于人工/自动核对首屏是否非空白。
-pub fn render_page_to(path: &std::path::Path, index: usize, out: &std::path::Path) -> i32 {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let res = match ext.as_str() {
-        "pdf" => crate::formats::pdf::render_page(path, index),
-        "djvu" | "djv" => crate::formats::djvu::render_page(path, index),
-        other => Err(format!("--render-page 只支持 pdf / djvu，收到「{other}」")),
-    };
-    match res {
-        Ok(png) => match std::fs::write(out, &png) {
-            Ok(()) => {
-                println!(
-                    "已导出第 {} 页：{}（{} 字节）",
-                    index + 1,
-                    out.display(),
-                    png.len()
-                );
-                0
-            }
-            Err(e) => {
-                println!("写入失败：{e}");
-                1
-            }
-        },
+/// `--open` 用：不启动界面，直接把一个文件按完整流程打开，打印解析结果。
+///
+/// 用途：拿真实书（MOBI / AZW3 / TXT / EPUB）验证解析是否正常，
+/// 比只能看「能不能开」的自检样本覆盖面更接近真实文件。
+pub fn open_probe(path: &std::path::Path) -> i32 {
+    let t0 = std::time::Instant::now();
+    let book = match crate::book::Book::open(path) {
+        Ok(b) => b,
         Err(e) => {
-            println!("渲染失败：{e}");
-            1
+            println!("FAIL {}", e);
+            return 1;
+        }
+    };
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    println!("OK 打开成功（{:.1} ms）", ms);
+    let flat_toc = crate::bg::flatten_book_toc(&book);
+    println!("目录: {} 条", flat_toc.len());
+    for (i, e) in flat_toc.iter().take(12).enumerate() {
+        println!("  {:>2}. [{}] {}", i + 1, e.level, e.title);
+    }
+    match book {
+        crate::book::Book::Epub(e) => {
+            println!("格式: EPUB");
+            println!("书名: {}", e.title);
+            println!("作者: {}", e.author);
+            println!("章节: {} 条", e.spine.len());
+        }
+        crate::book::Book::Flat(mut f) => {
+            println!("格式: {}", f.format);
+            println!("书名: {}", f.title);
+            println!("作者: {}", f.author);
+            println!("章节: {}", f.spine.len());
+            let keys: Vec<String> = f.spine.iter().take(2).cloned().collect();
+            for key in keys {
+                let html = f
+                    .read(&key)
+                    .map(|b| String::from_utf8_lossy(&b).to_string())
+                    .unwrap_or_default();
+                let text = strip_tags(&html);
+                let head: String = text.chars().take(100).collect();
+                println!(
+                    "章节 {}：HTML {} 字节，纯文本 {} 字，开头：{}",
+                    key,
+                    html.len(),
+                    text.chars().count(),
+                    head.replace('\n', " ")
+                );
+            }
         }
     }
+    0
+}
+
+/// 极简去标签，只用于探针里看正文开头。
+fn strip_tags(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut in_tag = false;
+    for c in html.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            c if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    out
 }
