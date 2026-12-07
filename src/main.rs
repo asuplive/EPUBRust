@@ -3,26 +3,33 @@
 //! 用法：
 //! ```text
 //! epubrust                    打开上次阅读的书（若有），否则显示欢迎页
-//! epubrust <file.epub>        直接打开指定文件（支持命令行参数）
+//! epubrust <file>             直接打开指定文件（命令行参数，支持 .lnk 快捷方式）
 //! epubrust --selftest <file>  无窗口自检，用于自动化验证
+//! epubrust --formats          列出当前支持的全部电子书格式
 //! epubrust --help             命令行帮助
 //! ```
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod assoc;
 mod bg;
+mod book;
 mod clipboard;
 mod css;
 mod epub;
 mod fixed;
 mod fonts;
+mod formats;
 mod html;
+mod lnk;
 mod pagination;
+mod samples;
 mod selftest;
 mod settings;
 mod shortcuts;
 mod theme;
+mod update;
 mod util;
 mod xmlparse;
 
@@ -58,7 +65,7 @@ fn main() {
         let code = match target {
             Some(t) => selftest::run(std::path::Path::new(&t)),
             None => {
-                println!("用法: epubrust --selftest <file.epub>");
+                println!("用法: epubrust --selftest <file>");
                 2
             }
         };
@@ -131,17 +138,83 @@ fn main() {
         std::process::exit(code);
     }
 
+    if let Some(i) = args.iter().position(|a| a == "--render-page") {
+        let file = args.get(i + 1).map(|s| s.trim_matches('"').to_string());
+        let idx = args.get(i + 2).and_then(|s| s.parse::<usize>().ok());
+        let out = args.get(i + 3).map(|s| s.trim_matches('"').to_string());
+        let code = match (file, idx, out) {
+            (Some(f), Some(n), Some(o)) => selftest::render_page_to(
+                std::path::Path::new(&f),
+                n,
+                std::path::Path::new(&o),
+            ),
+            _ => {
+                println!("用法: epubrust --render-page <file.pdf|file.djvu> <页码从 0 开始> <out.png>");
+                2
+            }
+        };
+        std::process::exit(code);
+    }
+
+    if args.iter().any(|a| a == "--assoc-status") {
+        println!("{}", assoc::status_line());
+        return;
+    }
+
+    if args.iter().any(|a| a == "--assoc-set") {
+        match assoc::set_default_handler() {
+            Ok(msg) => println!("{msg}"),
+            Err(e) => {
+                eprintln!("设置失败：{e}");
+                std::process::exit(1);
+            }
+        }
+        println!("---\n{}", assoc::status_line());
+        return;
+    }
+
+    if args.iter().any(|a| a == "--assoc-clear") {
+        match assoc::clear_default_handler() {
+            Ok(msg) => println!("{msg}"),
+            Err(e) => {
+                eprintln!("移除失败：{e}");
+                std::process::exit(1);
+            }
+        }
+        println!("---\n{}", assoc::status_line());
+        return;
+    }
+
+    if args.iter().any(|a| a == "--formats") {
+        println!("Epub Reader — 支持的电子书格式：");
+        for ext in book::SUPPORTED_EXTS {
+            println!("  .{ext}");
+        }
+        println!("  .lnk  （快捷方式，解析后按目标文件的真实格式打开）");
+        return;
+    }
+
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "Epub Reader — Rust 编写的 Windows EPUB 阅读器\n\
+            "Epub Reader — Rust 编写的 Windows 多格式电子书阅读器\n\
              \n\
              用法:\n  \
-             epubrust [file.epub]        打开指定 EPUB\n  \
+             epubrust [file]             打开指定文件（可拖入 .lnk 快捷方式）\n  \
+             epubrust --formats          列出支持的格式\n  \
              epubrust --selftest <file>  无界面自检\n  \
              epubrust --fixed <file>     整页图文书的版式识别诊断\n  \
+             epubrust --assoc-status     查看 .epub 文件关联状态\n  \
+             epubrust --assoc-set        把 Epub Reader 设为 .epub 默认打开程序\n  \
+             epubrust --assoc-clear      移除 .epub 关联（还原接管前的设置）\n  \
              epubrust --help             显示本帮助\n\
              \n\
-             快捷键: 程序内按 F1 查看，或见 README.md"
+             支持格式: {}\n\
+             快捷键: 程序内按 F1 查看，或见 README.md",
+            book::SUPPORTED_EXTS
+                .iter()
+                .map(|e| format!(".{e}"))
+                .collect::<Vec<_>>()
+                .join(" / ")
         );
         return;
     }

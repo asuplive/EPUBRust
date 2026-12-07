@@ -899,7 +899,7 @@ pub fn run(path: &Path) -> i32 {
     let mut ok_all3 = true;
     let mut detail3 = String::new();
     for (name, p, rect, want) in cases3 {
-        let got = crate::app::toolbar_visible(true, false, p, rect, false);
+        let got = crate::app::toolbar_visible(true, false, true, p, rect, false);
         if got != want {
             ok_all3 = false;
             detail3.push_str(&format!("{name} 期望 {want} 实得 {got}；"));
@@ -911,7 +911,7 @@ pub fn run(path: &Path) -> i32 {
         ("沉浸模式 → 隐藏", true, true, false, false),
         ("帮助面板打开 → 显示", true, false, true, true),
     ] {
-        let got = crate::app::toolbar_visible(has_book, immersive, None, None, panel);
+        let got = crate::app::toolbar_visible(has_book, immersive, true, None, None, panel);
         if got != want {
             ok_all3 = false;
             detail3.push_str(&format!("{name} 期望 {want} 实得 {got}；"));
@@ -940,10 +940,36 @@ pub fn run(path: &Path) -> i32 {
         ),
     );
 
+    // 7.0d 淘汰策略：正在显示的图**一张都不能动**，且同一状态下淘汰结果唯一。
+    //      旧实现把整章图片都算「显示中」，淘汰只能退回纯 LRU；而整章图片的
+    //      `used` 又被写成同一个时钟值，LRU 就退化成 HashMap 迭代顺序，
+    //      同一页里这一帧丢这张、下一帧丢那张，屏幕上的图持续闪进闪出。
+    //      修复后：只淘汰未钉住的图，全被钉住时返回 None（宁可短暂超额也不淘汰），
+    //      且同一时刻按路径字典序定序，结果可重复。
+    let keyed = [
+        ("c.png".to_string(), 9u64, false),
+        ("a.png".to_string(), 2u64, false),
+        ("b.png".to_string(), 2u64, true),
+    ];
+    let kv = crate::app::evict_victim_keyed(&keyed);
+    let all_pinned = [
+        ("x.png".to_string(), 1u64, true),
+        ("y.png".to_string(), 5u64, true),
+    ];
+    let kv_pin = crate::app::evict_victim_keyed(&all_pinned);
+    let oldest = crate::app::evict_oldest_keyed(&all_pinned);
+    r.check(
+        "图片淘汰策略：只淘汰未在显示的图，全在显示时不淘汰（彻底断开闪图循环）",
+        kv.as_deref() == Some("a.png") && kv_pin.is_none() && oldest.as_deref() == Some("x.png"),
+        format!(
+            "混合候选淘汰={kv:?}（期望 a.png：未保护且最久未用，同值时按路径定序）；全保护={kv_pin:?}（期望 None，不淘汰）；双倍预算兜底={oldest:?}（期望 x.png）"
+        ),
+    );
+
     // 7.1 拖放打开：frame() 里 handle_dropped 唯一的分支入口是 pick_epub_from_drop，
     //     这里注入资源管理器拖放实际会给出的各种路径形态，验证整条判定链路能选中 EPUB。
     let own = path.to_path_buf();
-    let d_direct = crate::app::pick_epub_from_drop(&[own.clone()]);
+    let d_direct = crate::app::pick_book_from_drop(&[own.clone()]);
     r.check(
         "拖放打开：.epub 直接拖入被接受（handle_dropped → open_path）",
         matches!(&d_direct, Ok(p) if p == &own),
@@ -952,7 +978,7 @@ pub fn run(path: &Path) -> i32 {
             Err(e) => format!("被拒绝：{e}"),
         },
     );
-    let d_quoted = crate::app::pick_epub_from_drop(&[std::path::PathBuf::from(format!(
+    let d_quoted = crate::app::pick_book_from_drop(&[std::path::PathBuf::from(format!(
         "\"{}\"",
         own.display()
     ))]);
@@ -961,7 +987,7 @@ pub fn run(path: &Path) -> i32 {
         matches!(&d_quoted, Ok(p) if p == &own),
         format!("{:?}", d_quoted.as_ref().map(|p| p.display().to_string())),
     );
-    let d_multi = crate::app::pick_epub_from_drop(&[
+    let d_multi = crate::app::pick_book_from_drop(&[
         std::env::temp_dir().join("epubrust_selftest_absent.epub"),
         own.clone(),
     ]);
@@ -970,7 +996,7 @@ pub fn run(path: &Path) -> i32 {
         matches!(&d_multi, Ok(p) if p == &own),
         format!("{:?}", d_multi.as_ref().map(|p| p.display().to_string())),
     );
-    let d_bad = crate::app::pick_epub_from_drop(&[std::env::temp_dir()
+    let d_bad = crate::app::pick_book_from_drop(&[std::env::temp_dir()
         .join("epubrust_selftest_not_epub.txt")]);
     r.check(
         "拖放打开：非 epub 给出可诊断提示（含 Ctrl+O / UIPI 说明）",
@@ -985,7 +1011,7 @@ pub fn run(path: &Path) -> i32 {
     );
     match own.parent() {
         Some(dir) => {
-            let d_dir = crate::app::pick_epub_from_drop(&[dir.to_path_buf()]);
+            let d_dir = crate::app::pick_book_from_drop(&[dir.to_path_buf()]);
             r.check(
                 "拖放打开：拖入文件夹可递归找到 epub",
                 d_dir.is_ok(),
@@ -2079,6 +2105,10 @@ pub fn run(path: &Path) -> i32 {
             None => "未解析出 Hello 文本项".to_string(),
         },
     );
+
+    // ---------- 5. 多格式阅读与 .lnk 快捷方式（0.3.0 新增） ----------
+    multi_format(&mut r, &ctx);
+
     r.line("");
     r.line(format!(
         "总计: {} 项，通过 {}，失败 {}，耗时 {:.0} ms",
@@ -2088,6 +2118,252 @@ pub fn run(path: &Path) -> i32 {
         t_all.elapsed().as_secs_f64() * 1000.0
     ));
     finish(r)
+}
+
+// ------------------------------------------------------- 多格式与快捷方式自检
+
+/// 样本落地目录：默认 `%TEMP%\epubrust_samples`，可用 `EPUBRUST_SAMPLE_DIR` 指定。
+fn sample_dir() -> std::path::PathBuf {
+    if let Ok(d) = std::env::var("EPUBRUST_SAMPLE_DIR") {
+        if !d.trim().is_empty() {
+            return std::path::PathBuf::from(d);
+        }
+    }
+    std::env::temp_dir().join("epubrust_samples")
+}
+
+/// 多格式链路自检：格式清单 → 未支持格式提示 → 真实样本生成 → 逐格式打开 + 分页。
+///
+/// 这里刻意不复用 EPUB 分支的任何结果：每种新增格式都重新走一次
+/// `book::Book::open` → `formats::*` → `html::parse_chapter` → `pagination::build_doc`，
+/// 和阅读器实际打开时是同一条路径，只是把渲染换成了单/双栏各排一次。
+fn multi_format(r: &mut Report, ctx: &egui::Context) {
+    r.line("");
+    r.line("== 多格式阅读与 .lnk 快捷方式（0.3.2） ==");
+
+    // ---------- 5.1 支持格式清单 ----------
+    let want = [
+        "epub", "txt", "rtf", "html", "htm", "fb2", "fb3", "odt", "pdb", "mobi", "azw3", "cbz",
+        "cbt", "cb7", "xps", "chm", "doc", "pdf", "djvu", "djv",
+    ];
+    let missing: Vec<&str> = want
+        .iter()
+        .copied()
+        .filter(|e| !crate::book::SUPPORTED_EXTS.contains(e))
+        .collect();
+    r.check(
+        "支持格式清单（20 种 + .lnk）",
+        missing.is_empty(),
+        if missing.is_empty() {
+            format!("{} 个扩展名全部在册", want.len())
+        } else {
+            format!("缺失 {missing:?}")
+        },
+    );
+
+    // ---------- 5.2 仍不支持的格式要给出中文原因 ----------
+    let pending = ["azw", "kfx", "lit"];
+    let mut pending_ok = true;
+    let mut pending_detail = String::new();
+    for ext in pending {
+        match crate::book::unsupported_hint(ext) {
+            Some(h) if !h.trim().is_empty() => pending_detail.push_str(&format!("{ext}:{h}；")),
+            _ => {
+                pending_ok = false;
+                pending_detail.push_str(&format!("{ext}:<无原因>；"));
+            }
+        }
+    }
+    r.check(
+        "仍不支持格式（AZW/KFX/LIT）有中文原因",
+        pending_ok,
+        pending_detail,
+    );
+
+    // ---------- 5.3 真实样本生成 ----------
+    let dir = sample_dir();
+    let t = Instant::now();
+    let samples = crate::samples::build_all(&dir);
+    let gen_ms = t.elapsed().as_secs_f64() * 1000.0;
+    let labels: Vec<&str> = samples.iter().map(|s| s.label).collect();
+    r.check(
+        "新增格式真实样本生成",
+        samples.len() >= 18,
+        format!(
+            "{:.1} ms，{} 个样本 [{}] → {}",
+            gen_ms,
+            samples.len(),
+            labels.join(" "),
+            dir.display()
+        ),
+    );
+
+    // ---------- 5.4 逐格式真实打开 + 排版 ----------
+    let cfg = css::StyleConfig::default();
+    let eng = css::Engine::build(&cfg, &[], None);
+    let popts = html::ParseOpts::default();
+    let mut all_ok = true;
+    let mut total_pages = 0usize;
+    for s in &samples {
+        let t = Instant::now();
+        let mut book = match crate::book::Book::open(&s.path) {
+            Ok(b) => b,
+            Err(e) => {
+                all_ok = false;
+                r.check(
+                    &format!("{} 打开与阅读", s.label),
+                    false,
+                    format!("打开失败：{e}"),
+                );
+                continue;
+            }
+        };
+        let open_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let format = book.format_name();
+        let title = book.title().to_string();
+        let spine_n = book.spine_len();
+        let mut toc_n = 0usize;
+        for e in book.toc() {
+            e.walk(&mut |_| toc_n += 1);
+        }
+        // 首章：解析成 Block 后单/双栏各排一次，确认走的是同一条排版管线
+        let href0 = book.spine().first().cloned().unwrap_or_default();
+        let text = book
+            .read_file(&href0)
+            .map(|b| util::decode_text(&b))
+            .unwrap_or_default();
+        let ctitle = book.chapter_title(0);
+        let ch = html::parse_chapter(&text, &util::parent_dir(&href0), &ctitle, &eng, &popts);
+        let blocks = ch.blocks.len();
+        let d1 = build(ctx, &ch, 1);
+        let d2 = build(ctx, &ch, 2);
+        total_pages += d1.pages.len() + d2.pages.len();
+        let ok = spine_n > 0
+            && !title.trim().is_empty()
+            && blocks > 0
+            && !d1.pages.is_empty()
+            && !d2.pages.is_empty();
+        if !ok {
+            all_ok = false;
+        }
+        let expect_comic = matches!(s.label, "CBZ" | "CBT" | "CB7");
+        let comic_ok = !expect_comic || spine_n >= 3;
+        if !comic_ok {
+            all_ok = false;
+        }
+        r.check(
+            &format!("{} 打开与阅读", s.label),
+            ok && comic_ok,
+            format!(
+                "{:.1} ms，格式 {}，书名《{}》，章节 {}，目录 {} 条，首章「{}」{} 块，单栏 {} 页 / 双栏 {} 页{}",
+                open_ms,
+                format,
+                title,
+                spine_n,
+                toc_n,
+                ctitle,
+                blocks,
+                d1.pages.len(),
+                d2.pages.len(),
+                if expect_comic {
+                    format!("，漫画页序 {}", if comic_ok { "正确" } else { "异常" })
+                } else {
+                    String::new()
+                }
+            ),
+        );
+    }
+    r.check(
+        "新增格式全部可打开并排版",
+        all_ok,
+        format!(
+            "{} 个样本，累计单/双栏 {} 页",
+            samples.len(),
+            total_pages
+        ),
+    );
+
+    // ---------- 5.5 .lnk 快捷方式：解析后按目标扩展名走同一流程 ----------
+    let lnk_path = dir.join("sample_txt.lnk");
+    match crate::book::Book::open(&lnk_path) {
+        Ok(mut b) => {
+            let fmt = b.format_name();
+            let title = b.title().to_string();
+            let spine_n = b.spine_len();
+            let href0 = b.spine().first().cloned().unwrap_or_default();
+            let text = b
+                .read_file(&href0)
+                .map(|x| util::decode_text(&x))
+                .unwrap_or_default();
+            let lnk_ok = fmt == "TXT" && spine_n > 0 && !text.trim().is_empty();
+            r.check(
+                ".lnk 快捷方式解析并打开目标",
+                lnk_ok,
+                format!(
+                    "{} → 目标格式 {}，书名《{}》，章节 {}，首章 {} 字",
+                    lnk_path.display(),
+                    fmt,
+                    title,
+                    spine_n,
+                    text.chars().count()
+                ),
+            );
+            // 与直接打开目标的一致性
+            let direct = crate::book::Book::open(&dir.join("sample.txt"));
+            let same = match direct {
+                Ok(mut d) => {
+                    let dh = d.spine().first().cloned().unwrap_or_default();
+                    let dt = d
+                        .read_file(&dh)
+                        .map(|x| util::decode_text(&x))
+                        .unwrap_or_default();
+                    dt == text
+                }
+                Err(_) => false,
+            };
+            r.check(
+                ".lnk 与直接打开目标结果一致",
+                same,
+                if same {
+                    "首章正文逐字相同".to_string()
+                } else {
+                    "首章正文不同".to_string()
+                },
+            );
+        }
+        Err(e) => {
+            r.check(".lnk 快捷方式解析并打开目标", false, format!("打开失败：{e}"));
+        }
+    }
+
+    // ---------- 5.5b 拖放入口（handle_dropped → pick_book_from_drop）也必须接受 .lnk ----------
+    let dropped = crate::app::pick_book_from_drop(&[lnk_path.clone()]);
+    let drop_ok = matches!(&dropped, Ok(p) if crate::lnk::is_lnk(p));
+    r.check(
+        "拖放 .lnk 快捷方式被接受（handle_dropped 入口）",
+        drop_ok,
+        match &dropped {
+            Ok(p) => format!(
+                "{} 通过拖放判定，打开时按目标真实格式解析",
+                p.display()
+            ),
+            Err(e) => format!("拖放被拒绝：{e}"),
+        },
+    );
+
+    // ---------- 5.6 未支持格式不能崩溃 ----------
+    let bogus = dir.join("sample_unsupported.xyz");
+    let _ = std::fs::write(&bogus, b"not an ebook");
+    let res = crate::book::Book::open(&bogus);
+    let nice = matches!(&res, Err(e) if !e.trim().is_empty());
+    r.check(
+        "未支持扩展名给出中文提示且不崩溃",
+        nice,
+        match res {
+            Err(e) => e,
+            Ok(_) => "居然打开了未知格式".to_string(),
+        },
+    );
 }
 
 // ------------------------------------------------------------------ 开发诊断
@@ -2949,4 +3225,39 @@ fn finish(r: Report) -> i32 {
     print!("{}", r.out);
     println!("报告已写入: {}", out_path.display());
     if r.fails == 0 { 0 } else { 1 }
+}
+
+/// 调试用：把 PDF / DjVu 的某一页渲染结果导出成 PNG，便于人工/自动核对首屏是否非空白。
+pub fn render_page_to(path: &std::path::Path, index: usize, out: &std::path::Path) -> i32 {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let res = match ext.as_str() {
+        "pdf" => crate::formats::pdf::render_page(path, index),
+        "djvu" | "djv" => crate::formats::djvu::render_page(path, index),
+        other => Err(format!("--render-page 只支持 pdf / djvu，收到「{other}」")),
+    };
+    match res {
+        Ok(png) => match std::fs::write(out, &png) {
+            Ok(()) => {
+                println!(
+                    "已导出第 {} 页：{}（{} 字节）",
+                    index + 1,
+                    out.display(),
+                    png.len()
+                );
+                0
+            }
+            Err(e) => {
+                println!("写入失败：{e}");
+                1
+            }
+        },
+        Err(e) => {
+            println!("渲染失败：{e}");
+            1
+        }
+    }
 }

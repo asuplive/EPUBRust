@@ -31,6 +31,16 @@ pub struct Settings {
     pub last_book: Option<String>,
     /// 窗口尺寸（逻辑像素）
     pub window: Option<[f32; 2]>,
+    /// 翻页方式：0 = 整屏翻页（默认），1 = 滚动翻页
+    pub page_mode: u8,
+    /// 工具栏（菜单栏）是否自动隐藏，默认开启
+    pub auto_hide_bar: bool,
+    /// 是否自动检查更新，默认开启
+    pub auto_update: bool,
+    /// 上次检查更新的时间（Unix 秒，0 表示从未检查）
+    pub last_update_check: u64,
+    /// 蓝奏云下载页地址（用户自定义，默认空；空时设置窗口里提示先填写）
+    pub lanzou_url: String,
 }
 
 impl Default for Settings {
@@ -65,6 +75,11 @@ impl Default for Settings {
             positions: HashMap::new(),
             last_book: None,
             window: Some([1180.0, 820.0]),
+            page_mode: PAGE_MODE_PAGED,
+            auto_hide_bar: true,
+            auto_update: true,
+            last_update_check: 0,
+            lanzou_url: String::new(),
         }
     }
 }
@@ -88,6 +103,11 @@ const LEGACY_LAYOUT: [(f32, f32, f32); 7] = [
     (16.0, 1.50, 54.0),
 ];
 
+/// 翻页方式：整屏翻页（默认）
+pub const PAGE_MODE_PAGED: u8 = 0;
+/// 翻页方式：滚动翻页（连续纵向滚动）
+pub const PAGE_MODE_SCROLL: u8 = 1;
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct RecentEntry {
     pub path: String,
@@ -95,10 +115,14 @@ pub struct RecentEntry {
     pub opened_at: u64,
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Default)]
+#[serde(default)]
 pub struct Position {
     pub chapter: usize,
     pub block: usize,
+    /// 章节内进度（0..1）：滚动翻页方式下用它还原精确的滚动位置，
+    /// 整屏翻页方式下作为块定位之外的二次校正。
+    pub progress: f32,
 }
 
 impl Settings {
@@ -207,6 +231,7 @@ impl Settings {
         if !self.column_gap.is_finite() {
             self.column_gap = d.column_gap;
         }
+        self.page_mode %= 2;
         self.style.sanitize();
         self
     }
@@ -228,11 +253,40 @@ impl Settings {
     }
 
     pub fn store_position(&mut self, path: &str, chapter: usize, block: usize) {
+        let progress = self
+            .positions
+            .get(path)
+            .filter(|p| p.chapter == chapter && p.block == block)
+            .map(|p| p.progress)
+            .unwrap_or(0.0);
         self.positions.insert(
             path.to_string(),
             Position {
                 chapter,
                 block,
+                progress,
+            },
+        );
+    }
+
+    /// 保存阅读位置（含章节内进度，滚动翻页方式下用于还原滚动偏移）
+    pub fn store_position_progress(
+        &mut self,
+        path: &str,
+        chapter: usize,
+        block: usize,
+        progress: f32,
+    ) {
+        self.positions.insert(
+            path.to_string(),
+            Position {
+                chapter,
+                block,
+                progress: if progress.is_finite() {
+                    progress.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                },
             },
         );
     }
@@ -289,6 +343,20 @@ mod tests {
         let back: Settings = serde_json::from_str(&json).expect("反序列化");
         assert_eq!(back.style, s.style);
         assert_eq!(back.style.fingerprint(), s.style.fingerprint());
+    }
+
+    #[test]
+    fn old_position_without_progress() {
+        // 老版本 positions 只有 chapter / block，缺 progress 时按 0 处理
+        let json = r#"{"positions":{"C:/a.epub":{"chapter":2,"block":7}}}"#;
+        let s: Settings = serde_json::from_str(json).expect("老配置");
+        let pos = s.position_of("C:/a.epub").expect("位置存在");
+        assert_eq!(pos.chapter, 2);
+        assert_eq!(pos.block, 7);
+        assert_eq!(pos.progress, 0.0);
+        assert_eq!(s.page_mode, PAGE_MODE_PAGED);
+        assert!(s.auto_hide_bar);
+        assert!(s.auto_update);
     }
 
     #[test]

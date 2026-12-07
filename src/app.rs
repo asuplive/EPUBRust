@@ -20,10 +20,40 @@ use crate::css::{self, Mode, StyleConfig};
 use crate::fonts::{self, EmbeddedFace, FontReport};
 use crate::html::Chapter;
 use crate::pagination::{self, Doc, SegKind, TextStyle};
-use crate::settings::Settings;
+use crate::settings::{self, Settings};
 use crate::shortcuts::{self, Action};
 use crate::theme::{self, Theme};
+use crate::update;
 use crate::util;
+
+/// 用系统默认浏览器打开一个链接。
+///
+/// 走 `cmd /c start "" <url>`：不依赖额外 crate，也不需要额外的 Win32 feature；
+/// `CREATE_NO_WINDOW` 避免闪一个黑框。
+fn open_url(url: &str) -> Result<(), String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err("地址为空".to_string());
+    }
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err(format!("不是有效的网页地址：{url}"));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("cmd")
+            .args(["/c", "start", "", url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("无法打开浏览器：{e}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        Err("仅支持 Windows".to_string())
+    }
+}
 
 /// 顶部工具栏预留高度（逻辑像素）
 const TOP_BAR_H: f32 = 34.0;
@@ -88,6 +118,12 @@ pub struct ReaderApp {
     /// 事件循环被这种无进展的补图循环占满，表现为窗口失去响应、CPU 归零、
     /// 新旧两帧内容叠在屏幕上。记住失败项后，坏图只尝试一次。
     img_failed: HashSet<(usize, String)>,
+    /// 补图退避表：（章号, 图片路径）→（已尝试次数, 允许再次尝试的时刻）。
+    ///
+    /// 即便保护集已经按当前页重建，极端情况下（单页图片总量超过双倍预算）仍可能
+    /// 出现「淘汰 → 补图」的循环。这里给它加指数退避：同一张图不会每帧都重排一次，
+    /// 最坏也只是慢一点出图，而不是屏幕上一直在闪。
+    img_retry: std::collections::HashMap<(usize, String), (u32, f64)>,
     /// 加载状态（用于显示加载页并请求重绘）
     loading: Option<Loading>,
     /// 需要定位到的段落（排版完成后生效，usize::MAX 表示本章最后一页）
@@ -141,6 +177,22 @@ pub struct ReaderApp {
     sel: Option<Selection>,
     /// 后台「复制图片」任务的结果槽；非空时每帧取一次并弹提示
     clip_job: Option<Arc<std::sync::Mutex<Option<String>>>>,
+    /// 设置窗口（翻页方式 / 默认 CSS / 样式微调 / 菜单栏 / 更新 / 文件关联）
+    show_settings: bool,
+    /// 滚动翻页方式：页内滚动偏移（像素，0..page_h）
+    scroll_dy: f32,
+    /// 上一帧阅读区高度（滚动模式的滚动步长基准）
+    page_h: f32,
+    /// 打开书时待恢复的章节内滚动进度（0..1），排版完成后按它定位
+    pending_progress: f32,
+    /// 左键点击放大的图片资源路径（浮层显示）
+    zoom_img: Option<String>,
+    /// 在线更新状态（后台检查 / 下载进度 / 结果）
+    update: crate::update::UpdateState,
+    /// 单击放大浮层遮蔽的正文点击（避免放大与选区冲突）
+    zoom_click_seen: bool,
+    /// 打开设置窗口时查询一次「是否已是 .epub 默认打开程序」（reg 子进程很贵，不能每帧查）
+    assoc_is_default: bool,
 }
 
 /// 选择端点：文本片段下标 + 片段内字符下标
@@ -197,6 +249,8 @@ struct Toast {
 /// 打开中的书：元数据 + 图片纹理缓存 + 当前阅读位置
 struct Book {
     path: String,
+    /// 格式显示名（EPUB / TXT / MOBI / CBZ …），仅用于界面提示
+    format: &'static str,
     spine_len: usize,
     images: ImageStore,
     cover: Option<egui::TextureHandle>,
@@ -225,8 +279,13 @@ struct ImageStore {
     bytes: u64,
     /// 逻辑时钟，用于 LRU
     clock: u64,
-    /// 当前正在显示的图片集合（整章 segs 引用到的图片）：
-    /// 淘汰时最后考虑它们，避免「补图 → 立刻被淘汰 → 再补图」的同页循环。
+    /// 当前**正在显示的那一页**引用到的图片：淘汰时绝对不动它们。
+    ///
+    /// 这里必须是「当前页」而不是「整章」：旧实现把整章所有 seg 的图片都塞进来，
+    /// 一页几十张头像的论坛书整章动辄上千条，保护集直接盖住整个缓存，
+    /// 淘汰就只能退化成「随便挑一张」——挑中的常常正是屏幕上的那张，
+    /// 于是「淘汰 → 下一帧发现缺图 → 后台补解码 → 又淘汰」在同一页内循环，
+    /// 肉眼就是图片不停地在一有、一没有之间跳动，中间露出「图片无法显示」。
     pinned: std::collections::HashSet<String>,
 }
 
@@ -245,31 +304,27 @@ impl ImageStore {
         self.tex.keys().cloned().collect()
     }
 
-    /// 标记若干图片为「刚刚使用」，避免随后的淘汰把它们清掉
+    /// 标记若干图片为「刚刚使用」，逐个递增逻辑时钟。
+    ///
+    /// 必须逐个递增而不是统一设成同一个时钟值：LRU 靠 `used` 排序，若一批图片
+    /// 全被写成同一个值，排序就退化成 HashMap 迭代顺序，淘汰出来的对象每帧都可能
+    /// 不同（同一页里这一帧丢这张、下一帧丢那张），画面就会持续抖动。
     fn touch(&mut self, keys: &[String]) {
-        self.clock += 1;
-        let clock = self.clock;
         for k in keys {
+            self.clock += 1;
+            let clock = self.clock;
             if let Some(e) = self.tex.get_mut(k) {
                 e.used = clock;
             }
         }
     }
 
-    /// 重建「当前显示中」的保护集。
+    /// 把保护集**整体替换**成「当前显示页引用到的图片」。
     ///
-    /// 即「本章所有 seg 引用到的图片路径（含行内头像）」。这些图在淘汰时被排到最后，
-    /// 保证一页里的图片不会因为数量上限在「已显示 ↔ 已淘汰」之间来回摆动——
-    /// 那是用户看到的小图片抖动 / 有的地方出现有的地方不出现的直接来源。
-    fn protect(&mut self, keys: Vec<String>) {
+    /// 只增不减的写法（旧的 `protect_add`）会让保护集随着翻页不断膨胀，
+    /// 几页之后又盖满了整张缓存，等于没保护。这里每帧按当前页重建。
+    fn set_pinned(&mut self, keys: Vec<String>) {
         self.pinned = keys.into_iter().collect();
-    }
-
-    /// 追加保护项（翻页命中排版缓存时用，只补当前页，不动整章集合之外的已有项）
-    fn protect_add(&mut self, keys: &[String]) {
-        for k in keys {
-            self.pinned.insert(k.clone());
-        }
     }
 
     /// 放入一张纹理并按上限淘汰
@@ -293,30 +348,66 @@ impl ImageStore {
     }
 
     fn evict(&mut self, ctx: &Context) {
-        while self.tex.len() > IMG_MAX_TEX || self.bytes > IMG_BUDGET_BYTES {
-            // 先淘汰「当前没在显示」的最久未用项；整张缓存都在显示时退化为纯 LRU，
-            // 保证循环一定能终止（不会因为全部被保护而卡死）。
-            let mut keys: Vec<String> = Vec::with_capacity(self.tex.len());
-            let mut cand: Vec<(u64, bool)> = Vec::with_capacity(self.tex.len());
+        loop {
+            if self.tex.len() <= IMG_MAX_TEX && self.bytes <= IMG_BUDGET_BYTES {
+                break;
+            }
+            let mut cand: Vec<(String, u64, bool)> = Vec::with_capacity(self.tex.len());
             for (k, e) in self.tex.iter() {
-                keys.push(k.clone());
-                cand.push((e.used, self.pinned.contains(k)));
+                cand.push((k.clone(), e.used, self.pinned.contains(k)));
             }
-            let Some(i) = evict_victim(&cand) else { break };
-            let key = keys.swap_remove(i);
-            if let Some(e) = self.tex.remove(&key) {
-                self.bytes = self.bytes.saturating_sub(e.bytes);
-                free_texture(ctx, e.tex);
+            // 只淘汰「当前页没在用」的图。当前页的图一个都不动：一旦动它，
+            // 下一帧就必然判定缺图、重新提交补解码，补完再被淘汰，
+            // 屏幕上就是图片持续闪进闪出。
+            if let Some(key) = evict_victim_keyed(&cand) {
+                if let Some(e) = self.tex.remove(&key) {
+                    self.bytes = self.bytes.saturating_sub(e.bytes);
+                    free_texture(ctx, e.tex);
+                }
+                continue;
             }
+            // 走到这里说明缓存里全是当前页要显示的图（单页图特别多 / 单页图特别大）。
+            // 只要还没到「双倍预算」这种硬上限，就宁可超一点内存也不淘汰：
+            // 淘汰只会换来下一次补图，抖动的代价远大于几兆显存。
+            if self.bytes > IMG_BUDGET_BYTES.saturating_mul(2) && self.tex.len() > 1 {
+                if let Some(key) = evict_oldest_keyed(&cand) {
+                    if let Some(e) = self.tex.remove(&key) {
+                        self.bytes = self.bytes.saturating_sub(e.bytes);
+                        free_texture(ctx, e.tex);
+                    }
+                    continue;
+                }
+            }
+            break;
         }
     }
 }
 
-/// 在纹理缓存里挑一个淘汰对象。
+/// 在纹理缓存里挑一个淘汰对象：只在「当前页没在用」的图里挑最久未用的那张。
 ///
-/// `entries` 每项为（最近使用时刻, 是否正在显示）。优先淘汰「没在显示」的最久未用项；
-/// 当整张缓存都在显示时退回纯 LRU，保证淘汰循环一定能推进。
+/// 同一时刻（`used` 相同）时按路径字典序取，保证淘汰结果确定，不会每帧换一张。
+/// 全部都在显示时返回 `None`——交给调用方决定是容忍超额还是走硬上限。
 /// 抽成纯函数便于自检直接断言优先级，不需要真实的 GPU 纹理。
+pub fn evict_victim_keyed(entries: &[(String, u64, bool)]) -> Option<String> {
+    entries
+        .iter()
+        .filter(|(_, _, pinned)| !*pinned)
+        .min_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
+        .map(|(k, _, _)| k.clone())
+}
+
+/// 兜底淘汰：连当前页的图也算进来，取最久未用的一张（同样按路径字典序定序）。
+pub fn evict_oldest_keyed(entries: &[(String, u64, bool)]) -> Option<String> {
+    entries
+        .iter()
+        .min_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
+        .map(|(k, _, _)| k.clone())
+}
+
+/// 旧接口：按（最近使用时刻, 是否正在显示）挑淘汰下标，供自检与历史用例复用。
+///
+/// 语义与 [`evict_victim_keyed`] 一致：优先挑没在显示的最久未用项；
+/// 整张缓存都在显示时退回纯 LRU。抽成纯函数便于自检直接断言优先级。
 pub fn evict_victim(entries: &[(u64, bool)]) -> Option<usize> {
     entries
         .iter()
@@ -448,12 +539,17 @@ pub fn wheel_in_panels(ptr: Option<Pos2>, rects: &[Rect]) -> bool {
 pub fn toolbar_visible(
     has_book: bool,
     immersive: bool,
+    auto_hide: bool,
     ptr: Option<Pos2>,
     toolbar_rect: Option<Rect>,
     panel_open: bool,
 ) -> bool {
     if !has_book || immersive {
         return false;
+    }
+    if !auto_hide {
+        // 关闭自动隐藏 = 常显（沉浸模式仍然隐藏，Ctrl+H 可恢复）
+        return true;
     }
     if panel_open {
         return true;
@@ -469,11 +565,14 @@ pub fn toolbar_visible(
     near_top || over_bar
 }
 
-/// 从拖放路径里挑出可打开的 EPUB：
+/// 从拖放路径里挑出可打开的电子书：
 /// - 兼容资源管理器偶尔给出的带引号路径
-/// - 支持直接拖文件夹（递归查找第一本 .epub）
-/// - 非 EPUB 给出明确原因，并提示管理员权限下 Windows UIPI 会阻断拖放
-pub fn pick_epub_from_drop(paths: &[PathBuf]) -> Result<PathBuf, String> {
+/// - 支持 `.lnk` 快捷方式：解析到真实目标后按目标扩展名判断（返回的仍是 `.lnk`
+///   原路径，真正展开由 [`crate::book::Book::open`] 统一完成，保证命令行 / 拖拽
+///    / 最近列表三条入口行为一致）
+/// - 支持直接拖文件夹（递归查找第一本受支持的电子书）
+/// - 不支持的格式给出明确原因，并提示管理员权限下 Windows UIPI 会阻断拖放
+pub fn pick_book_from_drop(paths: &[PathBuf]) -> Result<PathBuf, String> {
     if paths.is_empty() {
         return Err("没有收到拖入的文件".to_string());
     }
@@ -482,10 +581,10 @@ pub fn pick_epub_from_drop(paths: &[PathBuf]) -> Result<PathBuf, String> {
         let cleaned = raw.to_string_lossy().trim().trim_matches('"').to_string();
         let path = PathBuf::from(cleaned);
         if path.is_dir() {
-            match find_epub_in_dir(&path, 0) {
+            match find_book_in_dir(&path, 0) {
                 Some(found) => return Ok(found),
                 None => {
-                    skipped.push(format!("{}（目录里没有 .epub）", path.display()));
+                    skipped.push(format!("{}（目录里没有可识别的电子书）", path.display()));
                     continue;
                 }
             }
@@ -494,26 +593,77 @@ pub fn pick_epub_from_drop(paths: &[PathBuf]) -> Result<PathBuf, String> {
             skipped.push(format!("{}（路径不存在）", path.display()));
             continue;
         }
-        let is_epub = path
-            .extension()
-            .map(|e| e.eq_ignore_ascii_case("epub"))
-            .unwrap_or(false);
-        if is_epub || crate::epub::looks_like_epub(&path) {
+        // .lnk 先展开，按真实目标的扩展名判断能否打开
+        let target = if crate::lnk::is_lnk(&path) {
+            match crate::lnk::resolve(&path) {
+                Ok(t) => t,
+                Err(e) => {
+                    skipped.push(format!("{}（{e}）", path.display()));
+                    continue;
+                }
+            }
+        } else {
+            path.clone()
+        };
+        if target.is_dir() {
+            match find_book_in_dir(&target, 0) {
+                Some(found) => return Ok(found),
+                None => {
+                    skipped.push(format!(
+                        "{}（快捷方式指向的目录里没有可识别的电子书）",
+                        path.display()
+                    ));
+                    continue;
+                }
+            }
+        }
+        if is_book_file(&target) {
             return Ok(path);
         }
-        skipped.push(format!("{}（不是 EPUB）", path.display()));
+        let ext = target
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        match crate::book::unsupported_hint(&ext) {
+            Some(reason) => skipped.push(format!("{}（{reason}）", path.display())),
+            None => skipped.push(format!(
+                "{}（不是受支持的电子书格式）",
+                path.display()
+            )),
+        }
     }
     let head = skipped
         .first()
         .cloned()
         .unwrap_or_else(|| "未知文件".to_string());
     Err(format!(
-        "只支持拖入 .epub 文件：{head}。若本程序以管理员身份运行，Windows 会阻止资源管理器拖放，请改用 Ctrl+O 打开。"
+        "这个文件打不开：{head}。支持 {} 以及 .lnk 快捷方式。若本程序以管理员身份运行，\
+         Windows 会阻止资源管理器拖放，请改用 Ctrl+O 打开。",
+        crate::book::SUPPORTED_EXTS
+            .iter()
+            .map(|e| format!(".{e}"))
+            .collect::<Vec<_>>()
+            .join(" / ")
     ))
 }
 
-/// 在目录里递归找第一本 .epub（深度上限 4，避免扫到系统目录）
-fn find_epub_in_dir(dir: &Path, depth: usize) -> Option<PathBuf> {
+/// 是不是本程序能打开的文件（受支持扩展名，或没有扩展名但文件头认得出来）。
+fn is_book_file(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if crate::book::SUPPORTED_EXTS
+        .iter()
+        .any(|e| *e == ext.as_str())
+    {
+        return true;
+    }
+    crate::book::looks_like_book(path)
+}
+
+/// 在目录里递归找第一本可打开的电子书（深度上限 4，避免扫到系统目录）
+fn find_book_in_dir(dir: &Path, depth: usize) -> Option<PathBuf> {
     if depth > 4 {
         return None;
     }
@@ -524,11 +674,7 @@ fn find_epub_in_dir(dir: &Path, depth: usize) -> Option<PathBuf> {
         let p = entry.path();
         if p.is_dir() {
             subdirs.push(p);
-        } else if p
-            .extension()
-            .map(|e| e.eq_ignore_ascii_case("epub"))
-            .unwrap_or(false)
-        {
+        } else if is_book_file(&p) {
             files.push(p);
         }
     }
@@ -538,7 +684,7 @@ fn find_epub_in_dir(dir: &Path, depth: usize) -> Option<PathBuf> {
     }
     subdirs.sort();
     for d in subdirs {
-        if let Some(f) = find_epub_in_dir(&d, depth + 1) {
+        if let Some(f) = find_book_in_dir(&d, depth + 1) {
             return Some(f);
         }
     }
@@ -602,6 +748,7 @@ impl ReaderApp {
             inflight: None,
             failed_chapters: HashSet::new(),
             img_failed: HashSet::new(),
+            img_retry: std::collections::HashMap::new(),
             loading: None,
             pending_block: None,
             chunk_from: 0,
@@ -630,6 +777,14 @@ impl ReaderApp {
             float_rects: Vec::new(),
             sel: None,
             clip_job: None,
+            show_settings: false,
+            scroll_dy: 0.0,
+            page_h: 0.0,
+            pending_progress: 0.0,
+            zoom_img: None,
+            update: crate::update::UpdateState::default(),
+            zoom_click_seen: false,
+            assoc_is_default: false,
         };
         bench_log("app constructed (settings + fonts ready)");
         app
@@ -664,13 +819,14 @@ impl ReaderApp {
             self.last_activity = now;
         }
 
-        let text_focus = self.show_search || self.show_style;
+        let text_focus = self.show_search || self.show_style || self.show_settings;
         let actions = shortcuts::poll(&ctx, text_focus);
         for action in actions {
             self.apply_action(&ctx, action);
         }
 
         self.handle_wheel(&ctx, now);
+        self.tick_update(&ctx);
 
         let full = ui.max_rect();
         ui.painter().rect_filled(full, 0.0, theme.bg);
@@ -709,9 +865,32 @@ impl ReaderApp {
         let col_w = ((usable.width() - gap * cols.saturating_sub(1) as f32) / cols as f32).max(60.0);
         let col_h = usable.height().max(60.0);
 
+        self.page_h = col_h;
         let state = self.ensure_doc(&ctx, &style, col_w, col_h);
+        // 上次阅读位置里的章节内进度（滚动翻页方式）在这里落地：此刻 col_h 已知，
+        // 页码也已由 `ensure_doc` 定位完成。
+        if self.pending_progress > 0.0 {
+            let pr = self.pending_progress;
+            self.pending_progress = 0.0;
+            self.scroll_dy = if self.settings.page_mode == settings::PAGE_MODE_SCROLL {
+                pr.clamp(0.0, 0.999) * col_h
+            } else {
+                0.0
+            };
+        }
+        if self.settings.page_mode != settings::PAGE_MODE_SCROLL {
+            self.scroll_dy = 0.0;
+        } else {
+            self.scroll_dy = self.scroll_dy.clamp(0.0, (col_h - 1.0).max(0.0));
+        }
         match state {
-            DocState::Ready(d) => self.draw_pages(ui, d, &style, usable, cols, theme, col_w),
+            DocState::Ready(d) => {
+                if self.settings.page_mode == settings::PAGE_MODE_SCROLL {
+                    self.draw_pages_scroll(ui, d, &style, usable, cols, theme, col_w, col_h);
+                } else {
+                    self.draw_pages(ui, d, &style, usable, cols, theme, col_w);
+                }
+            }
             DocState::Loading => self.draw_loading(ui, usable, theme),
             DocState::Empty => self.draw_welcome(ui, full, theme),
         }
@@ -728,9 +907,12 @@ impl ReaderApp {
         self.draw_toc(&ctx, theme);
         self.draw_search(&ctx, theme);
         self.draw_style(&ctx, theme);
+        self.draw_settings(&ctx, theme);
+        self.draw_update(&ctx, theme);
         self.draw_help(&ctx, theme);
         self.draw_recent(&ctx, theme);
         self.draw_toast(&ctx, theme);
+        self.draw_image_zoom(&ctx, theme);
 
         // 事件驱动重绘：只在确有需要时请求，空闲时不再定时刷新
         self.request_repaint(&ctx, now);
@@ -827,6 +1009,7 @@ impl ReaderApp {
         let pos = self.settings.position_of(&meta.path);
         let mut book = Book {
             path: meta.path.clone(),
+            format: meta.format,
             spine_len: meta.spine_len.max(1),
             images: ImageStore::default(),
             cover: meta.cover.map(|(t, _)| t),
@@ -858,17 +1041,27 @@ impl ReaderApp {
         self.show_recent = false;
         self.failed_chapters.clear();
         self.img_failed.clear();
+        self.img_retry.clear();
         self.pending_block = Some(block);
+        self.pending_progress = pos.map(|p| p.progress).unwrap_or(0.0);
+        self.scroll_dy = 0.0;
+        self.zoom_img = None;
         self.pending_anchor = None;
         // 书内 @font-face 字体在此注册（关闭「使用书内内嵌字体」时自动跳过）
         self.install_fonts(ctx);
         if let Some(b) = self.book.as_ref() {
             let mut note = format!(
-                "样式：{} · 书内样式表 {} 个（{:.1} KB）",
-                self.settings.style.mode_enum().label(),
-                b.css_files,
-                b.css_bytes as f32 / 1024.0
+                "格式：{} · 样式：{}",
+                b.format,
+                self.settings.style.mode_enum().label()
             );
+            if b.css_files > 0 {
+                note.push_str(&format!(
+                    " · 书内样式表 {} 个（{:.1} KB）",
+                    b.css_files,
+                    b.css_bytes as f32 / 1024.0
+                ));
+            }
             if !b.faces.is_empty() {
                 note.push_str(&format!(" · 内嵌字体 {} 个", b.faces.len()));
             }
@@ -908,9 +1101,11 @@ impl ReaderApp {
         for p in res.failed_imgs.iter() {
             self.img_failed.insert((res_chapter, p.clone()));
         }
-        for (key, tex, bytes) in res.textures {
-            book.images.insert(ctx, key, tex, bytes);
-        }
+        // 这批纹理先暂存，等「当前显示页」算出来、把它引用的图片钉住之后再入库。
+        // 先入库的写法有问题：入库触发的淘汰只能看到上一页（或空）的保护集，
+        // 刚解码好的本页图片可能立刻被淘汰，下一帧又判定缺图、补图重排，
+        // 屏幕上的图就会持续闪进闪出。
+        let textures = res.textures;
         let mut used: Vec<String> = Vec::new();
         for seg in &res.doc.segs {
             if let SegKind::Image { path, .. } = &seg.kind {
@@ -926,8 +1121,6 @@ impl ReaderApp {
         }
         used.sort();
         used.dedup();
-        book.images.touch(&used);
-        book.images.protect(used.clone());
         let page = book.page;
 
         if let Some(note) = res.note {
@@ -982,12 +1175,62 @@ impl ReaderApp {
             self.set_page(p, cols, pages);
         }
         self.save_position();
+        // 先把「最终显示的这一页」引用的图片钉住，再入库这批纹理：
+        // 入库过程中的淘汰从此不会碰到本页的图。
+        self.refresh_image_pins();
+        if let Some(b) = self.book.as_mut() {
+            for (key, tex, bytes) in textures {
+                if tex.is_some() {
+                    // 这张图已经拿到纹理，退避记录作废，下次真被淘汰后可以立刻补
+                    self.img_retry.remove(&(res_chapter, key.clone()));
+                }
+                b.images.insert(ctx, key, tex, bytes);
+            }
+            // 按阅读顺序刷使用时刻（逐个递增，LRU 才有真实先后）
+            b.images.touch(&used);
+        }
+        // 入库时可能挤掉别的图，最后再按当前页确认一次保护集
+        self.refresh_image_pins();
         bench_log(&format!(
             "layout ready: chapter={} pages={} images={}",
             res.chapter,
             pages,
             used.len()
         ));
+    }
+
+    /// 把纹理保护集刷新成「当前显示页引用到的图片」，并把这些图标成最近使用。
+    ///
+    /// 每帧绘制前都会调用一次（命中排版缓存的翻页路径同样调用）：
+    /// 保护集只跟当前页走，翻页后旧页的图重新变成可淘汰对象，本页的图一定留到
+    /// 下一帧之后，绘制路径就不会在「有纹理 / 没有纹理」之间来回摆动。
+    fn refresh_image_pins(&mut self) {
+        let Some((doc, cols)) = self
+            .doc
+            .as_ref()
+            .map(|cd| (cd.doc.clone(), cd.key.cols.max(1)))
+        else {
+            return;
+        };
+        let page = self.book.as_ref().map(|b| b.page).unwrap_or(0);
+        let pins = page_image_paths(&doc, page, cols);
+        // 本页要显示的图立刻清掉补图退避：翻回上一页时能马上重取，
+        // 不会因为退避时间没到而先显示一段「图片无法显示」。
+        let chapter = self.book.as_ref().map(|b| b.chapter).unwrap_or(0);
+        for p in &pins {
+            self.img_retry.remove(&(chapter, p.clone()));
+        }
+        // 放大浮层正在看的那张图也必须留在缓存里，否则会被本帧的整页重建挤掉
+        let mut pins = pins;
+        if let Some(z) = self.zoom_img.clone()
+            && !pins.iter().any(|p| *p == z)
+        {
+            pins.push(z);
+        }
+        if let Some(b) = self.book.as_mut() {
+            b.images.touch(&pins);
+            b.images.set_pinned(pins);
+        }
     }
 
     /// 重新安装字体：启用「使用书内内嵌字体」时把书籍字体插到正文族最前面
@@ -1016,7 +1259,7 @@ impl ReaderApp {
 
     /// 切换样式模式（0..3），越界忽略
     fn set_style_mode(&mut self, ctx: &Context, idx: usize) {
-        if idx > 3 {
+        if idx >= Mode::all().len() {
             return;
         }
         if self.settings.style.mode == idx {
@@ -1053,6 +1296,9 @@ impl ReaderApp {
 
     /// 有效列数：用户选择双栏 + 窗口足够宽，否则降级单栏
     fn cols_effective(&self, usable_width: f32) -> usize {
+        if self.settings.page_mode == settings::PAGE_MODE_SCROLL {
+            return 1;
+        }
         if self.settings.columns >= 2 && usable_width >= TWO_COLUMN_MIN_WIDTH {
             2
         } else {
@@ -1073,7 +1319,7 @@ impl ReaderApp {
         if dropped.is_empty() {
             return;
         }
-        match pick_epub_from_drop(&dropped) {
+        match pick_book_from_drop(&dropped) {
             Ok(path) => {
                 self.toast_ok(format!(
                     "正在打开拖入的《{}》",
@@ -1106,6 +1352,12 @@ impl ReaderApp {
             }
             return;
         }
+        // 滚动翻页方式：滚轮直接推动页内偏移，观感是连续滚动；
+        // 整屏翻页方式仍按阈值累积，一次滚一格。
+        if self.settings.page_mode == settings::PAGE_MODE_SCROLL {
+            self.scroll_by(ctx, dy);
+            return;
+        }
         self.wheel_accum += dy;
         if now - self.last_wheel < 0.13 {
             return;
@@ -1116,6 +1368,36 @@ impl ReaderApp {
             self.last_wheel = now;
             self.page_step(ctx, dir);
         }
+    }
+
+    /// 滚动翻页：按像素推动页内偏移，越过页边界时自动换页 / 换章。
+    fn scroll_by(&mut self, ctx: &Context, dy: f32) {
+        let ph = self.page_h.max(1.0);
+        self.scroll_dy -= dy;
+        self.last_activity = self.now;
+        let mut guard = 0;
+        while guard < 12 {
+            guard += 1;
+            let before = self.book.as_ref().map(|b| (b.chapter, b.page));
+            if self.scroll_dy >= ph {
+                self.scroll_dy -= ph;
+                self.page_step(ctx, 1);
+            } else if self.scroll_dy < 0.0 {
+                self.scroll_dy += ph;
+                self.page_step(ctx, -1);
+            } else {
+                break;
+            }
+            let after = self.book.as_ref().map(|b| (b.chapter, b.page));
+            if before == after {
+                // 到底 / 到顶：夹住偏移，不再空转
+                self.scroll_dy = self.scroll_dy.clamp(0.0, (ph - 1.0).max(0.0));
+                break;
+            }
+        }
+        self.scroll_dy = self.scroll_dy.clamp(0.0, (ph - 1.0).max(0.0));
+        self.save_position();
+        self.persist(false);
     }
 
     fn apply_action(&mut self, ctx: &Context, action: Action) {
@@ -1231,9 +1513,27 @@ impl ReaderApp {
             }
             Action::Help => self.show_help = !self.show_help,
             Action::StylePanel => self.show_style = !self.show_style,
+            Action::CheckUpdate => {
+                if self.update.busy() {
+                    self.toast_ok("正在检查更新…");
+                } else {
+                    self.update.start();
+                    self.settings.last_update_check = crate::update::now_unix();
+                    self.persist(false);
+                    self.toast_ok("开始检查更新…");
+                    self.show_settings = true;
+                }
+            }
+            Action::Settings => {
+                self.show_settings = !self.show_settings;
+                self.update.lanzou = self.settings.lanzou_url.clone();
+                if self.show_settings {
+                    self.assoc_is_default = crate::assoc::is_default_handler();
+                }
+            }
             Action::SetStyleMode(i) => self.set_style_mode(ctx, i),
             Action::NextStyleMode => {
-                let next = (self.settings.style.mode + 1) % 4;
+                let next = (self.settings.style.mode + 1) % Mode::all().len();
                 self.set_style_mode(ctx, next);
             }
             Action::ToggleEmbeddedCss => {
@@ -1255,7 +1555,11 @@ impl ReaderApp {
                 self.after_style_change(ctx, true);
             }
             Action::Escape => {
-                if self.show_search {
+                if self.zoom_img.is_some() {
+                    // 图片放大浮层优先级最高：Esc 先关浮层
+                    self.zoom_img = None;
+                    self.zoom_click_seen = false;
+                } else if self.show_search {
                     self.show_search = false;
                 } else if self.show_style {
                     self.show_style = false;
@@ -1282,7 +1586,20 @@ impl ReaderApp {
 
     fn open_dialog(&mut self, ctx: &Context) {
         let picked = rfd::FileDialog::new()
+            .add_filter(
+                "电子书（全部支持格式）",
+                &[
+                    "epub", "txt", "rtf", "htm", "html", "fb2", "fb3", "odt", "pdb", "mobi",
+                    "azw3", "cbz", "cbt", "cb7", "lnk",
+                ],
+            )
             .add_filter("EPUB 电子书", &["epub"])
+            .add_filter("纯文本 / RTF", &["txt", "rtf"])
+            .add_filter("网页 / FictionBook", &["htm", "html", "fb2", "fb3", "odt"])
+            .add_filter("Kindle / PalmDoc", &["mobi", "azw3", "pdb"])
+            .add_filter("漫画包", &["cbz", "cbt", "cb7"])
+            .add_filter("书签快捷方式（.lnk）", &["lnk"])
+            .add_filter("所有文件", &["*"])
             .set_title("选择 EPUB 文件")
             .pick_file();
         if let Some(path) = picked {
@@ -1307,6 +1624,7 @@ impl ReaderApp {
         self.pending_block = None;
         self.failed_chapters.clear();
         self.img_failed.clear();
+        self.img_retry.clear();
         self.loading = Some(Loading {
             label: format!(
                 "正在打开《{}》…",
@@ -1414,13 +1732,9 @@ impl ReaderApp {
             }
             if ckey == key {
                 // 翻页 / 切成双栏都命中缓存，没有新的排版结果回传：这里必须把纹理保护集
-                // 跟着当前页刷新，否则本页的小图在后续解码插入纹理时可能被当成最久未用
-                // 淘汰，接着又补图重排，肉眼就是小图闪烁或某处图一下有一阵没。
-                let page = self.book.as_ref().map(|b| b.page).unwrap_or(0);
-                let pins = page_image_paths(&doc, page, key.cols);
-                if let Some(b) = self.book.as_mut() {
-                    b.images.protect_add(&pins);
-                }
+                // 跟着当前页重建（整体替换，不是追加），否则本页的小图在后续解码插入
+                // 纹理时可能被当成最久未用淘汰，接着又补图重排，肉眼就是小图闪烁。
+                self.refresh_image_pins();
                 let same_job = self
                     .inflight
                     .map(|f| f.chapter == chapter_idx && f.key == key)
@@ -1484,6 +1798,31 @@ impl ReaderApp {
         };
         if missing.is_empty() {
             return;
+        }
+        // 退避：同一张图刚补过就等一会儿再补。这是保护集失效时的最后一道保险，
+        // 保证最坏情况是「出图慢一点」，而不是整页图片持续闪进闪出。
+        let now = self.now;
+        let missing: Vec<String> = missing
+            .into_iter()
+            .filter(|p| {
+                self.img_retry
+                    .get(&(chapter_idx, p.clone()))
+                    .map(|(_, next)| *next <= now)
+                    .unwrap_or(true)
+            })
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        for p in missing.iter() {
+            let slot = self
+                .img_retry
+                .entry((chapter_idx, p.clone()))
+                .or_insert((0, 0.0));
+            slot.0 = slot.0.saturating_add(1);
+            // 0.8s → 1.6s → 3.2s …，封顶 5s
+            let backoff = (0.4f64 * (1u32 << slot.0.min(4)) as f64).min(5.0);
+            slot.1 = now + backoff;
         }
         // 补图是「静默重排」：不显示加载页，避免每帧闪一次加载态
         self.submit_layout(
@@ -1692,6 +2031,7 @@ impl ReaderApp {
             b.chapter = idx.min(last);
             b.page = 0;
         }
+        self.scroll_dy = 0.0;
         self.doc = None;
         self.pending_block = None;
         ctx.request_repaint();
@@ -1707,7 +2047,13 @@ impl ReaderApp {
             .as_ref()
             .map(|c| c.doc.block_at_page(page))
             .unwrap_or(0);
-        self.settings.store_position(&path, chapter, block);
+        if self.settings.page_mode == settings::PAGE_MODE_SCROLL {
+            let ph = self.page_h.max(1.0);
+            self.settings
+                .store_position_progress(&path, chapter, block, self.scroll_dy / ph);
+        } else {
+            self.settings.store_position(&path, chapter, block);
+        }
     }
 
     fn persist(&mut self, force: bool) {
@@ -1979,7 +2325,7 @@ impl ReaderApp {
             Arc::new(std::sync::Mutex::new(None));
         let slot2 = slot.clone();
         std::thread::spawn(move || {
-            let msg = match crate::epub::Epub::open(Path::new(&epub_path)) {
+            let msg = match crate::book::Book::open(Path::new(&epub_path)) {
                 Ok(mut ep) => match ep.read_file(&src2) {
                     Some(bytes) => match image::load_from_memory(&bytes) {
                         Ok(img) => {
@@ -2124,6 +2470,143 @@ impl ReaderApp {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// 滚动翻页方式的绘制：当前页按页内偏移整体上移，下方接续下一页顶部内容，
+    /// 观感是连续滚动；分页模型、阅读位置记录与图片保护集全部沿用原实现。
+    fn draw_pages_scroll(
+        &mut self,
+        ui: &mut egui::Ui,
+        doc: Arc<Doc>,
+        style: &TextStyle,
+        usable: Rect,
+        cols: usize,
+        theme: Theme,
+        col_w: f32,
+        page_h: f32,
+    ) {
+        let Some(page) = self.book.as_ref().map(|b| b.page) else {
+            return;
+        };
+        let pages = doc.pages.len().max(1);
+        let dy = self.scroll_dy.clamp(0.0, (page_h - 1.0).max(0.0));
+        let clip_old = ui.clip_rect();
+        ui.set_clip_rect(usable.intersect(clip_old));
+        // 本页：整体上移 dy；矩形高度保持 page_h，保证版心宽度与行距不变
+        let rect_cur = Rect::from_min_max(
+            Pos2::new(usable.left(), usable.top() - dy),
+            Pos2::new(usable.right(), usable.bottom() - dy),
+        );
+        self.draw_pages(ui, doc.clone(), style, rect_cur, cols, theme, col_w);
+        if dy > 0.5 {
+            let next = page + cols;
+            if next < pages {
+                if let Some(b) = self.book.as_mut() {
+                    b.page = next;
+                }
+                let rect_next = Rect::from_min_max(
+                    Pos2::new(usable.left(), usable.top() + (page_h - dy)),
+                    Pos2::new(usable.right(), usable.bottom() + (page_h - dy)),
+                );
+                self.draw_pages(ui, doc.clone(), style, rect_next, cols, theme, col_w);
+                if let Some(b) = self.book.as_mut() {
+                    b.page = page;
+                }
+            }
+        }
+        ui.set_clip_rect(clip_old);
+    }
+
+    /// 图片放大浮层：左键点击正文图片后全屏居中悬浮显示原图，
+    /// 点击任意位置 / Esc 关闭。放大期间该图加入纹理保护集，不会被 LRU 淘汰。
+    fn draw_image_zoom(&mut self, ctx: &Context, theme: Theme) {
+        let Some(path) = self.zoom_img.clone() else {
+            return;
+        };
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.zoom_img = None;
+            self.zoom_click_seen = false;
+            return;
+        }
+        let clicked = ctx.input(|i| i.pointer.any_click());
+        if clicked {
+            if self.zoom_click_seen {
+                // 打开浮层的那一次点击不算关闭
+                self.zoom_click_seen = false;
+            } else {
+                self.zoom_img = None;
+                return;
+            }
+        }
+        let screen = ctx.viewport_rect();
+        let tex = {
+            let mut got = None;
+            if let Some(b) = self.book.as_mut() {
+                b.images.touch(std::slice::from_ref(&path));
+                got = b.images.get(&path).map(|t| (t.id(), t.size_vec2()));
+            }
+            got
+        };
+        let (tex_id, size) = match tex {
+            Some((id, size)) => (Some(id), size),
+            None => (None, Vec2::new(360.0, 260.0)),
+        };
+        let avail = Vec2::new(screen.width() * 0.92, screen.height() * 0.88);
+        // 小图不放大到糊，大图按屏幕缩放；至少保留原大的 1/8 以免极端比例溢出
+        let scale = (avail.x / size.x.max(1.0))
+            .min(avail.y / size.y.max(1.0))
+            .max(0.02);
+        let draw = Vec2::new(size.x * scale, size.y * scale);
+        let rect = Rect::from_center_size(screen.center(), draw);
+        let layer = egui::LayerId::new(
+            egui::Order::Tooltip,
+            egui::Id::new("epubrust_img_zoom_layer"),
+        );
+        let painter = ctx.layer_painter(layer);
+        painter.rect_filled(
+            screen,
+            egui::CornerRadius::ZERO,
+            Color32::from_black_alpha(180),
+        );
+        painter.rect_filled(rect, egui::CornerRadius::same(3), theme.panel);
+        match tex_id {
+            Some(id) => {
+                painter.image(
+                    id,
+                    rect,
+                    Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
+            None => {
+                painter.text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    "图片正在解码，请稍候…",
+                    pagination::font_id(14.0, false, false),
+                    theme.fg,
+                );
+                // 缺纹理时给一个低频唤醒，等后台补图完成
+                ctx.request_repaint_after(Duration::from_millis(200));
+            }
+        }
+        painter.rect_stroke(
+            rect,
+            egui::CornerRadius::same(3),
+            Stroke::new(1.0, theme.border),
+            egui::StrokeKind::Inside,
+        );
+        painter.text(
+            Pos2::new(screen.center().x, screen.bottom() - 28.0),
+            Align2::CENTER_BOTTOM,
+            format!(
+                "{} × {} 像素 · 左键任意处或 Esc 关闭 · 右键图片可复制原图",
+                size.x.round() as i64,
+                size.y.round() as i64
+            ),
+            pagination::font_id(12.5, false, false),
+            theme.muted,
+        );
+    }
+
     fn draw_pages(
         &mut self,
         ui: &mut egui::Ui,
@@ -2148,7 +2631,9 @@ impl ReaderApp {
         let secondary = ui.ctx().input(|i| i.pointer.secondary_clicked());
         // 指针落在目录窗口 / 其它浮动面板 / 版心之外时不参与正文命中
         let ptr = raw_ptr.filter(|p| {
-            usable.expand(1.0).contains(*p)
+            // 放大查看浮层打开时正文不吃点击：点击的唯一含义是「关闭浮层」
+            self.zoom_img.is_none()
+                && usable.expand(1.0).contains(*p)
                 && !self.toc_rect.map(|r| r.contains(*p)).unwrap_or(false)
                 && !wheel_in_panels(Some(*p), &self.float_rects)
         });
@@ -2637,10 +3122,16 @@ impl ReaderApp {
                             Pos2::new(text_x + (inner_w - size.x).max(0.0) / 2.0, y),
                             *size,
                         );
-                        // 指针停在图片上：记下路径（右键复制原图），并把光标换成「可复制」
+                        // 指针停在图片上：左键放大查看、右键复制原图
                         if ptr.map(|p| rect.contains(p)).unwrap_or(false) {
                             hovered_image = Some(path.clone());
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::Copy);
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            if pressed && self.zoom_img.is_none() {
+                                // 左键单击图片 → 打开放大浮层（正文点击不再参与选区）
+                                self.zoom_img = Some(path.clone());
+                                self.zoom_click_seen = true;
+                                self.sel = None;
+                            }
                         }
                         let tex = self.book.as_ref().and_then(|b| b.images.get(path));
                         match tex {
@@ -2830,9 +3321,10 @@ impl ReaderApp {
         let visible = toolbar_visible(
             self.book.is_some(),
             self.settings.immersive,
+            self.settings.auto_hide_bar,
             ptr,
             self.toolbar_rect,
-            self.show_help || self.show_search,
+            self.show_help || self.show_search || self.show_settings,
         );
         if !visible {
             self.toolbar_rect = None;
@@ -2890,6 +3382,12 @@ impl ReaderApp {
                             }
                             if ui.button("最近").on_hover_text("Ctrl+Shift+O").clicked() {
                                 cmds.push(Action::Recent);
+                            }
+                            if ui.button("设置").on_hover_text("Ctrl+,").clicked() {
+                                cmds.push(Action::Settings);
+                            }
+                            if ui.button("更新").on_hover_text("立即检查在线更新").clicked() {
+                                cmds.push(Action::CheckUpdate);
                             }
                             if ui.button("帮助").on_hover_text("F1").clicked() {
                                 cmds.push(Action::Help);
@@ -3117,6 +3615,416 @@ impl ReaderApp {
         self.search_msg = Some("本章未找到匹配内容".into());
     }
 
+    /// 记录当前位置并作废排版缓存：重排后仍回到同一段。
+    ///
+    /// 字号 / 行距 / 页边距 / 栏数 / 翻页方式变化都会触发重排，若不先把当前位置
+    /// 转成 block 记住，重排完页码会归零，读者就被扔回章首。
+    fn reflow_keep_position(&mut self) {
+        let blk = match (self.doc.as_ref(), self.book.as_ref()) {
+            (Some(cd), Some(b)) => Some(cd.doc.block_at_page(b.page)),
+            _ => None,
+        };
+        if let Some(b) = blk {
+            self.pending_block = Some(b);
+        }
+        self.doc = None;
+        self.inflight = None;
+        self.pending_anchor = None;
+        self.scroll_dy = 0.0;
+        self.pending_progress = 0.0;
+    }
+
+    /// 在线更新：到点自动检查、收取后台结果。
+    ///
+    /// 自动检查只在「开启自动更新 + 距上次检查超过 24 小时 + 本次运行尚未检查过」时触发，
+    /// 且只弹提示不自动下载替换 —— 静默替换正在运行的 exe 会被杀软误报，也会因文件占用失败。
+    fn tick_update(&mut self, ctx: &Context) {
+        let t = ctx.input(|i| i.time);
+        if self.settings.auto_update
+            && !self.update.busy()
+            && self.update.should_auto_check(t, self.settings.last_update_check)
+        {
+            self.update.start();
+            self.settings.last_update_check = crate::update::now_unix();
+            self.persist(false);
+        }
+        if self.update.poll() {
+            match self.update.phase.clone() {
+                update::Phase::Newer(r) => self.toast_ok(format!(
+                    "发现新版本 {}（当前 {}）",
+                    r.tag,
+                    update::current_version()
+                )),
+                update::Phase::Latest(tag) => {
+                    if self.show_settings {
+                        self.toast_ok(format!("已是最新版本（{tag}）"));
+                    }
+                }
+                update::Phase::Failed(e) => {
+                    if self.show_settings {
+                        self.toast_err(e);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self.update.busy() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+    }
+
+    /// 右下角「有新版本」提示条（自动检查发现新版本时出现，可一键查看或忽略）
+    fn draw_update(&mut self, ctx: &Context, theme: Theme) {
+        let update::Phase::Newer(rel) = self.update.phase.clone() else {
+            return;
+        };
+        let mut dismiss = false;
+        let mut go = false;
+        let shown = egui::Area::new(egui::Id::new("epubrust_update_notice"))
+            .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-14.0, -34.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(theme.panel)
+                    .stroke(Stroke::new(1.0, theme.border))
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "有新版本 {}（当前 {}）",
+                                    rel.tag,
+                                    update::current_version()
+                                ))
+                                .color(theme.heading)
+                                .size(12.5),
+                            );
+                            if ui.button("查看").clicked() {
+                                go = true;
+                            }
+                            if ui.button("忽略").clicked() {
+                                dismiss = true;
+                            }
+                        });
+                    });
+            });
+        self.float_rects.push(shown.response.rect);
+        if go {
+            self.show_settings = true;
+            if let Err(e) = open_url(&rel.url) {
+                self.toast_err(e);
+            }
+        }
+        if dismiss {
+            self.update.phase = update::Phase::Idle;
+        }
+    }
+
+    /// 设置窗口：翻页方式 / 默认 CSS / 样式微调入口 / 菜单栏自动隐藏 / 在线更新 / 文件关联。
+    ///
+    /// 窗口内所有控件只改本地副本，关闭窗口后再统一比对落地：这样一次拖动滑块
+    /// 只在松开（或值真正变化）后重排一次，不会边拖边重排把界面拖卡。
+    fn draw_settings(&mut self, ctx: &Context, theme: Theme) {
+        if !self.show_settings {
+            return;
+        }
+        let mut open = true;
+        let mut page_mode = self.settings.page_mode;
+        let mut auto_hide = self.settings.auto_hide_bar;
+        let mut auto_update = self.settings.auto_update;
+        let mut lanzou = self.settings.lanzou_url.clone();
+        let mut cfg = self.settings.style.clone();
+        let mut font_size = self.settings.font_size;
+        let mut line_spacing = self.settings.line_spacing;
+        let mut margin = self.settings.margin;
+        let mut gap = self.settings.column_gap;
+        let phase = self.update.phase.clone();
+        let busy = self.update.busy();
+        let assoc_default = self.assoc_is_default;
+        let cur_ver = update::current_version().to_string();
+        let mut do_check = false;
+        let mut do_assoc = false;
+        let mut do_unassoc = false;
+        let mut open_style = false;
+        let mut reset_all = false;
+        let mut url: Option<String> = None;
+
+        let muted = |t: &str| {
+            egui::RichText::new(t.to_string())
+                .color(theme.muted)
+                .size(11.5)
+        };
+        let head = |t: &str| {
+            egui::RichText::new(t.to_string())
+                .color(theme.heading)
+                .size(13.0)
+                .strong()
+        };
+        let status_text = match &phase {
+            update::Phase::Idle => format!("当前版本 {cur_ver}（本次运行尚未检查）"),
+            update::Phase::Checking => format!("当前版本 {cur_ver}，正在检查…"),
+            update::Phase::Latest(tag) => format!("当前版本 {cur_ver}，已是最新（远端 {tag}）"),
+            update::Phase::Newer(r) => format!("当前版本 {cur_ver} → 可更新到 {}", r.tag),
+            update::Phase::Failed(e) => format!("检查失败：{e}"),
+        };
+        let newer_url = match &phase {
+            update::Phase::Newer(r) => Some(r.url.clone()),
+            _ => None,
+        };
+
+        let shown = egui::Window::new("设置")
+            .open(&mut open)
+            .default_width(520.0)
+            .default_pos(Pos2::new(330.0, 70.0))
+            .collapsible(false)
+            .resizable(true)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("epubrust_settings_scroll")
+                    .max_height(560.0)
+                    .show(ui, |ui| {
+                        // -------------------------------------------------- 阅读
+                        ui.label(head("阅读与界面"));
+                        ui.horizontal(|ui| {
+                            ui.label("翻页方式");
+                            ui.radio_value(
+                                &mut page_mode,
+                                settings::PAGE_MODE_PAGED,
+                                "整屏翻页（默认）",
+                            );
+                            ui.radio_value(
+                                &mut page_mode,
+                                settings::PAGE_MODE_SCROLL,
+                                "滚动翻页",
+                            );
+                        });
+                        ui.label(muted(
+                            "整屏翻页：滚轮 / 方向键一次翻一整屏；滚动翻页：连续纵向滚动，自动单栏。",
+                        ));
+                        ui.checkbox(
+                            &mut auto_hide,
+                            "菜单栏自动隐藏（默认开启，鼠标移到左上角或 Ctrl+H 唤出）",
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut font_size, 10.0..=60.0)
+                                .text("字号")
+                                .fixed_decimals(0),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut line_spacing, 1.0..=3.0)
+                                .text("行距")
+                                .fixed_decimals(2),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut margin, 8.0..=200.0)
+                                .text("页边距")
+                                .fixed_decimals(0),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut gap, 0.0..=120.0)
+                                .text("栏间距")
+                                .fixed_decimals(0),
+                        );
+                        ui.add_space(4.0);
+                        ui.separator();
+
+                        // -------------------------------------------------- 样式
+                        ui.label(head("样式"));
+                        ui.horizontal(|ui| {
+                            ui.label("默认使用 CSS");
+                            egui::ComboBox::from_id_salt("epubrust_default_css")
+                                .selected_text(cfg.mode_enum().label())
+                                .show_ui(ui, |ui| {
+                                    for m in Mode::all() {
+                                        ui.selectable_value(&mut cfg.mode, m as usize, m.label());
+                                    }
+                                });
+                        });
+                        ui.label(muted(cfg.mode_enum().desc()));
+                        ui.checkbox(&mut cfg.embedded_css, "使用书籍自带 CSS（选择「原书样式」时生效）");
+                        ui.checkbox(&mut cfg.embedded_fonts, "使用书籍内嵌字体");
+                        ui.horizontal(|ui| {
+                            if ui.button("样式微调（KOReader 式）").clicked() {
+                                open_style = true;
+                            }
+                            ui.label(muted("字号系数 / 段间距 / 缩进 / 对齐 / 自定义 CSS"));
+                        });
+                        ui.add_space(4.0);
+                        ui.separator();
+
+                        // -------------------------------------------------- 更新
+                        ui.label(head("在线更新"));
+                        ui.checkbox(&mut auto_update, "自动检查更新（默认开启，启动后每 24 小时最多一次）");
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(!busy, egui::Button::new("检查更新"))
+                                .clicked()
+                            {
+                                do_check = true;
+                            }
+                            ui.label(muted(&status_text));
+                        });
+                        ui.horizontal(|ui| {
+                            if ui.button("GitHub 仓库").clicked() {
+                                url = Some(update::GITHUB_RELEASES.to_string());
+                            }
+                            if ui.button("最新版本下载页").clicked() {
+                                url = Some(newer_url.clone().unwrap_or_else(|| {
+                                    update::GITHUB_LATEST.to_string()
+                                }));
+                            }
+                            if ui
+                                .add_enabled(
+                                    !lanzou.trim().is_empty(),
+                                    egui::Button::new("蓝奏云下载页"),
+                                )
+                                .clicked()
+                            {
+                                url = Some(lanzou.trim().to_string());
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("蓝奏云地址");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut lanzou)
+                                    .desired_width(320.0)
+                                    .hint_text("https://xxx.lanzou…（可留空）"),
+                            );
+                        });
+                        ui.label(muted(
+                            "自动更新 = 自动检查并提示新版本，不会静默替换正在运行的程序；更新包请从上面的下载页获取。",
+                        ));
+                        ui.add_space(4.0);
+                        ui.separator();
+
+                        // -------------------------------------------------- 文件关联
+                        ui.label(head("文件关联"));
+                        ui.label(format!(
+                            "当前状态：{}",
+                            if assoc_default {
+                                "已设为 .epub 的默认打开程序"
+                            } else {
+                                "尚未接管 .epub"
+                            }
+                        ));
+                        ui.horizontal(|ui| {
+                            if ui.button("设为 EPUB 默认打开程序").clicked() {
+                                do_assoc = true;
+                            }
+                            if ui.add_enabled(assoc_default, egui::Button::new("移除关联")).clicked()
+                            {
+                                do_unassoc = true;
+                            }
+                        });
+                        ui.label(muted(
+                            "只写当前用户注册表（HKCU），不需要管理员权限；若系统仍交给别的程序，请在 Windows「设置 → 默认应用」里确认。",
+                        ));
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            if ui.button("恢复默认设置").clicked() {
+                                reset_all = true;
+                            }
+                            ui.label(muted("保留书架、每本书的阅读位置与蓝奏云地址"));
+                        });
+                    });
+            });
+        if let Some(r) = shown {
+            self.float_rects.push(r.response.rect);
+        }
+        if !open {
+            self.show_settings = false;
+        }
+        if open_style {
+            self.show_style = true;
+        }
+
+        // ---------------------------------------------------------------- 落地
+        cfg.sanitize();
+        let old_style = self.settings.style.clone();
+        let style_changed = cfg != old_style;
+        let fonts_changed = cfg.embedded_fonts != old_style.embedded_fonts;
+        let layout_changed = page_mode != self.settings.page_mode
+            || (font_size - self.settings.font_size).abs() > 0.001
+            || (line_spacing - self.settings.line_spacing).abs() > 0.001
+            || (margin - self.settings.margin).abs() > 0.001
+            || (gap - self.settings.column_gap).abs() > 0.001;
+
+        if reset_all {
+            let keep_recent = std::mem::take(&mut self.settings.recent);
+            let keep_positions = std::mem::take(&mut self.settings.positions);
+            let keep_last = self.settings.last_book.clone();
+            let keep_window = self.settings.window;
+            let keep_lanzou = self.settings.lanzou_url.clone();
+            self.settings = Settings::default();
+            self.settings.recent = keep_recent;
+            self.settings.positions = keep_positions;
+            self.settings.last_book = keep_last;
+            self.settings.window = keep_window;
+            self.settings.lanzou_url = keep_lanzou.clone();
+            self.update.lanzou = keep_lanzou;
+            self.reflow_keep_position();
+            self.install_fonts(ctx);
+            self.persist(true);
+            self.toast_ok("已恢复默认设置（书架与阅读位置保留）");
+            return;
+        }
+
+        self.settings.auto_hide_bar = auto_hide;
+        self.settings.auto_update = auto_update;
+        if lanzou.trim() != self.settings.lanzou_url {
+            self.settings.lanzou_url = lanzou.trim().to_string();
+            self.update.lanzou = self.settings.lanzou_url.clone();
+            self.persist(true);
+        }
+        if layout_changed || style_changed {
+            self.reflow_keep_position();
+        }
+        self.settings.page_mode = page_mode;
+        self.settings.font_size = font_size;
+        self.settings.line_spacing = line_spacing;
+        self.settings.margin = margin;
+        self.settings.column_gap = gap;
+        if style_changed {
+            self.settings.style = cfg;
+            self.after_style_change(ctx, fonts_changed);
+        } else if layout_changed {
+            self.persist(false);
+        }
+
+        if do_check {
+            if !self.update.busy() {
+                self.update.start();
+                self.settings.last_update_check = crate::update::now_unix();
+                self.persist(false);
+            }
+        }
+        if do_assoc {
+            match crate::assoc::set_default_handler() {
+                Ok(msg) => {
+                    self.toast_ok(msg);
+                    self.assoc_is_default = crate::assoc::is_default_handler();
+                }
+                Err(e) => self.toast_err(format!("设置默认打开程序失败：{e}")),
+            }
+        }
+        if do_unassoc {
+            match crate::assoc::clear_default_handler() {
+                Ok(msg) => {
+                    self.toast_ok(msg);
+                    self.assoc_is_default = crate::assoc::is_default_handler();
+                }
+                Err(e) => self.toast_err(format!("移除关联失败：{e}")),
+            }
+        }
+        if let Some(u) = url
+            && let Err(e) = open_url(&u)
+        {
+            self.toast_err(e);
+        }
+    }
+
     fn draw_style(&mut self, ctx: &Context, theme: Theme) {
         if !self.show_style {
             return;
@@ -3137,7 +4045,7 @@ impl ReaderApp {
             .resizable(true)
             .show(ctx, |ui| {
                 ui.label(
-                    egui::RichText::new("样式模式（Ctrl+Shift+1…4 直选，Ctrl+Shift+M 循环）")
+                    egui::RichText::new("样式模式（Ctrl+Shift+1…5 直选，Ctrl+Shift+M 循环）")
                         .color(theme.heading)
                         .size(13.0)
                         .strong(),
@@ -3436,7 +4344,7 @@ impl ReaderApp {
                     }
                     ui.add_space(6.0);
                     ui.label(
-                        egui::RichText::new("也可以把 .epub 文件直接拖进窗口")
+                        egui::RichText::new("也可以把电子书文件或 .lnk 快捷方式直接拖进窗口")
                             .size(12.0)
                             .color(theme.muted),
                     );

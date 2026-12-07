@@ -27,7 +27,11 @@ pub enum Action {
     Help,
     /// 打开 / 关闭样式面板
     StylePanel,
-    /// 切换到第 N 种样式模式（0 原书 / 1 标准书籍 / 2 标准 HTML / 3 自定义）
+    /// 打开 / 关闭设置窗口
+    Settings,
+    /// 立即检查在线更新
+    CheckUpdate,
+    /// 切换到第 N 种样式模式（0 原书 / 1 多看 / 2 标准书籍 / 3 标准 HTML / 4 自定义）
     SetStyleMode(usize),
     /// 循环到下一套样式模式
     NextStyleMode,
@@ -60,7 +64,9 @@ pub const HELP_TABLE: &[(&str, &str)] = &[
     ("Ctrl+F", "在当前章节内搜索"),
     ("Ctrl+C / 选区上右键", "复制选中的文字（右键插图复制原图）"),
     ("Ctrl+Shift+S", "打开 / 关闭样式面板（模式、自定义 CSS、微调）"),
-    ("Ctrl+Shift+1 … 4", "直接选择样式模式：原书 / 标准书籍 / 标准 HTML / 自定义 CSS"),
+    ("左键单击正文插图", "放大悬浮查看原图（再点任意处或 Esc 关闭）"),
+    ("Ctrl+,", "打开 / 关闭设置窗口"),
+    ("Ctrl+Shift+1 … 5", "直接选择样式模式：原书 / 多看 / 标准书籍 / 标准 HTML / 自定义 CSS"),
     ("Ctrl+Shift+M", "循环切换样式模式"),
     ("Ctrl+Shift+E", "开关「使用书内 CSS」（KOReader 的 embedded style）"),
     ("Ctrl+Shift+F", "开关「使用书内内嵌字体」（@font-face）"),
@@ -69,7 +75,7 @@ pub const HELP_TABLE: &[(&str, &str)] = &[
     ("F1 或 ?", "打开 / 关闭本帮助面板"),
     ("Esc", "关闭面板 / 退出沉浸模式"),
     ("Ctrl+Q", "退出程序"),
-    ("鼠标滚轮", "上 / 下翻页"),
+    ("鼠标滚轮", "整屏翻页方式：上 / 下翻页；滚动翻页方式：连续滚动"),
     ("拖拽 .epub 到窗口", "直接打开"),
 ];
 
@@ -81,7 +87,7 @@ pub fn poll(ctx: &Context, text_focus: bool) -> Vec<Action> {
     }
     ctx.input_mut(|i| {
         // 样式模式直选（Ctrl+Shift+1..4）先于主题直选消费，避免键位抢占
-        let style_keys = [Key::Num1, Key::Num2, Key::Num3, Key::Num4];
+        let style_keys = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5];
         for (idx, key) in style_keys.iter().enumerate() {
             if i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, *key) {
                 actions.push(Action::SetStyleMode(idx));
@@ -89,6 +95,9 @@ pub fn poll(ctx: &Context, text_focus: bool) -> Vec<Action> {
         }
         if i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::S) {
             actions.push(Action::StylePanel);
+        }
+        if i.consume_key(Modifiers::CTRL, Key::Comma) {
+            actions.push(Action::Settings);
         }
         if i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::M) {
             actions.push(Action::NextStyleMode);

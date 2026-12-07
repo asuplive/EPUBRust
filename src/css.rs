@@ -37,6 +37,8 @@ pub enum Mode {
     StandardHtml = 2,
     /// 自定义 CSS：设置里可编辑的一段覆盖样式
     Custom = 3,
+    /// 多看样式：忽略书内 CSS，使用多看阅读器观感的中文排版基线
+    Duokan = 4,
 }
 
 impl Mode {
@@ -45,6 +47,7 @@ impl Mode {
             1 => Self::StandardBook,
             2 => Self::StandardHtml,
             3 => Self::Custom,
+            4 => Self::Duokan,
             _ => Self::Book,
         }
     }
@@ -59,6 +62,7 @@ impl Mode {
             Self::StandardBook => "标准书籍样式",
             Self::StandardHtml => "标准 HTML 样式",
             Self::Custom => "自定义 CSS",
+            Self::Duokan => "多看样式",
         }
     }
 
@@ -68,12 +72,17 @@ impl Mode {
             Self::StandardBook => "忽略书内 CSS，使用首行缩进 2em、两端对齐、段间不空行的中文书籍排版",
             Self::StandardHtml => "忽略书内 CSS，使用接近浏览器的 HTML 默认渲染（段间留白、首行不缩进）",
             Self::Custom => "忽略书内 CSS，只使用下方自定义 CSS（可继续叠加在标准 HTML 之上）",
+            Self::Duokan => {
+                "忽略书内 CSS，按多看阅读器观感重排：首行缩进 2em、行高 1.8、段距 0.7em、\
+                 标题/引用/诗歌/目录/脚注各自独立样式，图片居中不拉伸，链接低调"
+            }
         }
     }
 
-    pub fn all() -> [Mode; 4] {
+    pub fn all() -> [Mode; 5] {
         [
             Mode::Book,
+            Mode::Duokan,
             Mode::StandardBook,
             Mode::StandardHtml,
             Mode::Custom,
@@ -462,7 +471,10 @@ impl Decls {
             st.align = a;
         }
         if let Some(l) = self.indent {
-            let v = l.em(st.font_px);
+            // text-indent 用**父级字号**换算：排版阶段首行缩进按版心基准字号乘算，
+            // 若这里改用本元素刚设置的 font-size，`font-size:150% + text-indent:24px`
+            // 会被算成 1em，实际画出来只有 16px 而非 24px。
+            let v = l.em(base_px);
             st.indent_em = if v.is_finite() { v } else { 0.0 };
         }
         if let Some(l) = self.line_height {
@@ -905,8 +917,12 @@ impl Selector {
         if !right.matches(last) {
             return false;
         }
+        // `parts[k].0` 描述的是 `parts[k-1]` 与 `parts[k]` 之间的关系，
+        // 从右往左匹配时必须取右侧那一项的关系，否则 `body > p` 会退化成后代选择器。
         let mut i = stack.len() - 1;
-        for (comb, comp) in self.parts.iter().rev().skip(1) {
+        for k in (1..self.parts.len()).rev() {
+            let comb = self.parts[k].0;
+            let comp = &self.parts[k - 1].1;
             match comb {
                 Comb::Child => {
                     if i == 0 || !comp.matches(&stack[i - 1]) {
@@ -1081,6 +1097,7 @@ impl Engine {
                     sheets.push(book_sheet());
                 }
             }
+            Mode::Duokan => sheets.push(duokan_sheet()),
             Mode::StandardBook => sheets.push(book_sheet()),
             Mode::StandardHtml => {}
             Mode::Custom => sheets.push(Arc::new(parse_sheet(&config.custom_css))),
@@ -1246,6 +1263,107 @@ code, kbd, samp { font-family: monospace; font-size: 0.92em; }
 hr { margin: 1.2em 0; border: 1px solid #bbbbbb; }
 "#;
 
+/// 多看样式基线（多看阅读器观感的中文排版）。
+///
+/// 与 [`BOOK_CSS`] 的差别：
+/// - 正文首行缩进用 `text-indent: 2em` 表达，不依赖多看私有属性；
+/// - 标题、段落、引用、诗歌（`verse`/`poem`）、目录、脚注分别独立成条；
+/// - 行高 1.8、段距 0.7em，页边距克制（由排版层再叠加用户设置）；
+/// - 图片居中不拉伸、链接低调（不用亮蓝色）。
+pub const DUOKAN_CSS: &str = r#"
+html { margin: 0; padding: 0; }
+body { font-size: 16px; line-height: 1.8; text-align: justify; text-indent: 0; margin: 0; padding: 0; }
+
+/* ---- 段落：首行缩进 2em，段间距 0.7em ---- */
+p { margin: 0.7em 0; text-indent: 2em; text-align: justify; }
+p.first, p.noindent, p.no-indent { text-indent: 0; }
+div, section, article, main, header, footer, aside, nav { margin: 0; text-indent: 0; }
+/* 标题后第一段顶格（多看习惯：标题下的首段不再缩进） */
+h1 + p, h2 + p, h3 + p, h4 + p, h5 + p, h6 + p { text-indent: 0; }
+
+/* ---- 标题：不缩进、居中、与后文至少两行同页 ---- */
+h1, h2, h3, h4, h5, h6 {
+    text-indent: 0;
+    text-align: center;
+    font-weight: bold;
+    line-height: 1.45;
+    margin: 1.2em 0 0.7em 0;
+    page-break-after: avoid;
+    page-break-inside: avoid;
+}
+h1 { font-size: 1.5em; }
+h2 { font-size: 1.32em; }
+h3 { font-size: 1.18em; }
+h4 { font-size: 1.06em; }
+h5 { font-size: 1.0em; }
+h6 { font-size: 0.94em; }
+hgroup { text-indent: 0; }
+
+/* ---- 引用：左侧细线 + 略小字号，段内不再缩进 ---- */
+blockquote {
+    margin: 0.8em 1.2em;
+    padding: 0.15em 0 0.15em 0.7em;
+    border-left: 1px solid #d0d0d0;
+    color: #444444;
+    font-size: 0.96em;
+    text-indent: 0;
+}
+blockquote p { text-indent: 0; margin: 0.3em 0; }
+
+/* ---- 诗歌 / 韵文：居中偏左，保留换行，不缩进 ---- */
+.verse, .poem, .poetry, div.verse, div.poem, p.verse, p.poem {
+    text-indent: 0;
+    text-align: left;
+    margin: 0.35em 2em;
+    line-height: 1.7;
+}
+
+/* ---- 列表：悬挂缩进交给排版层，正文不再缩进 ---- */
+ul, ol { margin: 0.6em 0 0.6em 1.5em; padding-left: 0; text-indent: 0; }
+li { text-indent: 0; margin: 0.2em 0; }
+li p { text-indent: 0; margin: 0.15em 0; }
+dl { margin: 0.8em 0; text-indent: 0; }
+dt { font-weight: bold; text-indent: 0; margin: 0.45em 0 0.15em 0; }
+dd { margin: 0 0 0.45em 1.6em; text-indent: 0; }
+
+/* ---- 目录：层级清晰、不缩进、条目紧凑 ---- */
+nav, .toc, .tocpage, ul.toc, ol.toc { text-indent: 0; margin: 0.8em 0; }
+.toc li, nav li, ul.toc li, ol.toc li { text-indent: 0; margin: 0.28em 0; list-style: none; }
+.toc a, nav a { color: #333333; text-decoration: none; }
+.toc li ul, nav li ul { margin: 0.2em 0 0.2em 1.2em; }
+
+/* ---- 脚注：页底脚注条与文内脚注标号 ---- */
+.footnote, .footnotes, .duokan-footnote-content, .duokan-footnote-item {
+    text-indent: 0;
+    font-size: 0.88em;
+    line-height: 1.55;
+    color: #555555;
+    margin: 0.3em 0;
+}
+.footnote p, .footnotes p, .duokan-footnote-content p { text-indent: 0; margin: 0.2em 0; }
+sup.footnote-ref, a.footnote-ref, .duokan-footnote { font-size: 0.75em; vertical-align: super; line-height: 1.1; }
+
+/* ---- 图片：居中、不拉伸、不超出页宽 ---- */
+img { max-width: 100%; margin: 0.5em auto; text-indent: 0; }
+figure { margin: 0.8em 0; text-align: center; text-indent: 0; }
+figure img { margin: 0 auto; }
+figcaption { font-size: 0.88em; text-align: center; color: #666666; text-indent: 0; margin: 0.25em 0 0.8em 0; }
+
+/* ---- 表格 ---- */
+table { margin: 0.8em 0; border-collapse: collapse; font-size: 0.94em; }
+caption { text-align: center; font-size: 0.9em; text-indent: 0; margin-bottom: 0.4em; }
+th, td { border: 1px solid #cccccc; padding: 0.22em 0.5em; text-indent: 0; }
+th { font-weight: bold; text-align: center; }
+
+/* ---- 行内元素与分隔线 ---- */
+a { color: #4a4a4a; text-decoration: none; border-bottom: 1px solid #d5d5d5; }
+hr { margin: 1.1em 0; border: 1px solid #dddddd; }
+sup, sub { line-height: 1.15; text-indent: 0; }
+small { font-size: 0.86em; }
+code, kbd, samp { font-family: monospace; font-size: 0.9em; }
+pre { text-indent: 0; margin: 0.7em 0; font-family: monospace; font-size: 0.9em; white-space: pre; }
+"#;
+
 /// 自定义 CSS 的默认内容（带说明，便于用户直接改）
 pub const DEFAULT_CUSTOM_CSS: &str = r#"/* 自定义样式：仅在「自定义 CSS」模式下生效。
    它叠加在内置「标准 HTML 渲染样式」之上，可覆盖任意元素。
@@ -1261,6 +1379,11 @@ pre, code { font-family: monospace; }
 fn ua_sheet() -> Arc<Sheet> {
     static S: OnceLock<Arc<Sheet>> = OnceLock::new();
     S.get_or_init(|| Arc::new(parse_sheet(UA_CSS))).clone()
+}
+
+fn duokan_sheet() -> Arc<Sheet> {
+    static S: OnceLock<Arc<Sheet>> = OnceLock::new();
+    S.get_or_init(|| Arc::new(parse_sheet(DUOKAN_CSS))).clone()
 }
 
 fn book_sheet() -> Arc<Sheet> {

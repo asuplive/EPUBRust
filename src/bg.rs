@@ -1,4 +1,5 @@
-//! 后台工作线程：EPUB 打开、章节解析、分页排版、图片解码全部在独立线程执行。
+//! 后台工作线程：打开书（EPUB 及 TXT / MOBI / CBZ 等多格式）、章节解析、分页排版、
+//! 图片解码全部在独立线程执行。
 //! 只把结果（纹理句柄 + 排版好的 [`Doc`]）通过 channel 回传 UI 线程。
 //!
 //! 设计要点：
@@ -17,8 +18,8 @@ use std::thread;
 
 use egui::{Context, TextureHandle, Vec2};
 
+use crate::book::Book;
 use crate::css;
-use crate::epub::Epub;
 use crate::fixed;
 use crate::fonts::{self, EmbeddedFace};
 use crate::html::{self, BlockKind, Chapter};
@@ -64,6 +65,8 @@ pub struct FlatToc {
 /// 打开成功后的书籍元数据（UI 线程只需要这些，不再持有 `Epub`）。
 pub struct BookMeta {
     pub path: String,
+    /// 格式显示名（EPUB / TXT / MOBI / CBZ …）
+    pub format: &'static str,
     pub spine_len: usize,
     pub title: String,
     pub author: String,
@@ -97,7 +100,7 @@ pub struct DocRes {
 
 /// 后台任务
 pub enum Job {
-    /// 打开 EPUB
+    /// 打开文件（任意受支持格式，`.lnk` 会先展开）
     Open { seq: u64, path: PathBuf },
     /// 解析章节 + 分页排版 + 解码本章图片
     Layout {
@@ -162,7 +165,7 @@ impl Worker {
             ctx: ctx.clone(),
             tx: res_tx,
             latest_layout: latest_layout.clone(),
-            epub: None,
+            book: None,
             chapters: ChapterCache::new(),
             book_css: Vec::new(),
             fixed_css: None,
@@ -208,7 +211,7 @@ struct Inner {
     ctx: Context,
     tx: Sender<Res>,
     latest_layout: Arc<AtomicU64>,
-    epub: Option<Epub>,
+    book: Option<Book>,
     path: String,
     chapters: ChapterCache,
     /// 打开的书的样式表（manifest 里 text/css，已解析）。
@@ -278,25 +281,27 @@ impl Inner {
     }
 
     fn open_inner(&mut self, path: &Path) -> Result<BookMeta, String> {
-        let mut epub = Epub::open(path)?;
-        if epub.spine.is_empty() {
-            return Err("EPUB 的 spine 为空，没有可阅读的章节".to_string());
+        let mut book = Book::open(path)?;
+        if book.spine_len() == 0 {
+            return Err(format!(
+                "{} 里没有可阅读的章节（文件可能是空的或结构异常）",
+                book.format_name()
+            ));
         }
         let path_str = path.display().to_string();
-        let title = if epub.title.trim().is_empty() {
+        let title = if book.title().trim().is_empty() {
             util::file_stem(&path_str)
         } else {
-            epub.title.clone()
+            book.title().to_string()
         };
-        let flat_toc = flatten_toc(&epub);
-        let cover = epub
-            .cover
-            .clone()
+        let flat_toc = flatten_book_toc(&book);
+        let cover = book
+            .take_cover()
             .and_then(|b| decode_image(&self.ctx, "__cover", &b, COVER_EDGE))
             .map(|(_, tex, bytes)| (tex, bytes));
-        let spine = epub.spine.clone();
-        // 书内样式：manifest 里的 text/css 资源 + @font-face 字体
-        let css_sources = collect_css(&mut epub);
+        let spine = book.spine().to_vec();
+        // 书内样式：manifest 里的 text/css 资源 + @font-face 字体（仅 EPUB 有）
+        let css_sources = collect_css(&mut book);
         let css_files = css_sources.len();
         let css_bytes = css_sources.iter().map(|(_, t)| t.len()).sum::<usize>();
         self.book_css = css_sources
@@ -323,12 +328,14 @@ impl Inner {
             util::fixed_log(&format!("[open] fixed_book=false css_files={}", css_files));
             None
         };
-        let (faces, bad_faces) = collect_fonts(&mut epub, &css_sources);
+        let (faces, bad_faces) = collect_fonts(&mut book, &css_sources);
+        let format = book.format_name();
         let meta = BookMeta {
             path: path_str.clone(),
-            spine_len: epub.spine.len(),
+            format,
+            spine_len: book.spine_len(),
             title,
-            author: epub.author.clone(),
+            author: book.author().to_string(),
             flat_toc,
             cover,
             spine,
@@ -337,8 +344,7 @@ impl Inner {
             faces,
             bad_faces,
         };
-        epub.cover = None; // 封面字节不再驻留
-        self.epub = Some(epub);
+        self.book = Some(book);
         self.path = path_str;
         self.chapters.clear();
         self.sizes.clear();
@@ -416,9 +422,9 @@ impl Inner {
                 return;
             }
             let decoded = self
-                .epub
+                .book
                 .as_mut()
-                .and_then(|e| e.read_file(&src))
+                .and_then(|b| b.read_file(&src))
                 .and_then(|bytes| decode_image(&self.ctx, &src, &bytes, max_edge));
             match decoded {
                 Some((size, tex, bytes)) => {
@@ -483,14 +489,14 @@ impl Inner {
         if let Some(c) = self.chapters.get(idx, fp) {
             return Some(c);
         }
-        // 先取出固定版式样式索引（下面要可变借用 self.epub）。
+        // 先取出固定版式样式索引（下面要可变借用 self.book）。
         let fixed_css = self.fixed_css.clone();
-        let epub = self.epub.as_mut()?;
-        let href = epub.spine.get(idx)?.clone();
-        let bytes = epub.read_file(&href)?;
+        let book = self.book.as_mut()?;
+        let href = book.spine().get(idx)?.clone();
+        let bytes = book.read_file(&href)?;
         let text = util::decode_text(&bytes);
         let base = util::parent_dir(&href);
-        let title = epub.chapter_title(idx);
+        let title = book.chapter_title(idx);
         // 章节内 <style> 作为最后一层样式表参与层叠
         let chapter_sheet = if cfg.embedded_css {
             let raw = html::extract_style_text(&text);
@@ -568,10 +574,34 @@ fn chapter_fingerprint(cfg: &css::StyleConfig, line_spacing: f32) -> u64 {
     cfg.fingerprint() ^ ls.wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
+/// 资源来源：EPUB（lib 内条目）与非 EPUB 扁平书都要能被样式/字体收集复用。
+pub(crate) trait AssetSource {
+    fn assets(&self) -> &[(String, String, String)];
+    fn asset_bytes(&mut self, path: &str) -> Option<Vec<u8>>;
+}
+
+impl AssetSource for Book {
+    fn assets(&self) -> &[(String, String, String)] {
+        self.manifest()
+    }
+    fn asset_bytes(&mut self, path: &str) -> Option<Vec<u8>> {
+        self.read_file(path)
+    }
+}
+
+impl AssetSource for crate::epub::Epub {
+    fn assets(&self) -> &[(String, String, String)] {
+        &self.manifest
+    }
+    fn asset_bytes(&mut self, path: &str) -> Option<Vec<u8>> {
+        self.read_file(path)
+    }
+}
+
 /// 收集 manifest 里的样式表（zip 内路径 + 原文），损坏的样式直接跳过。
-pub(crate) fn collect_css(epub: &mut Epub) -> Vec<(String, String)> {
-    let list: Vec<String> = epub
-        .manifest
+pub(crate) fn collect_css<S: AssetSource + ?Sized>(book: &mut S) -> Vec<(String, String)> {
+    let list: Vec<String> = book
+        .assets()
         .iter()
         .filter(|(_, path, media)| {
             media.eq_ignore_ascii_case("text/css") || path.to_ascii_lowercase().ends_with(".css")
@@ -584,7 +614,7 @@ pub(crate) fn collect_css(epub: &mut Epub) -> Vec<(String, String)> {
         if !seen.insert(path.clone()) {
             continue;
         }
-        let Some(bytes) = epub.read_file(&path) else {
+        let Some(bytes) = book.asset_bytes(&path) else {
             continue;
         };
         let text = util::decode_text(&bytes);
@@ -597,8 +627,8 @@ pub(crate) fn collect_css(epub: &mut Epub) -> Vec<(String, String)> {
 
 /// 从样式表里提取 `@font-face`，读取 zip 内字体文件并做 SFNT 校验。
 /// 返回（可用字体列表，不可用字体数量）。
-fn collect_fonts(
-    epub: &mut Epub,
+fn collect_fonts<S: AssetSource + ?Sized>(
+    book: &mut S,
     css_sources: &[(String, String)],
 ) -> (Vec<EmbeddedFace>, usize) {
     /// 单个字体文件上限（超出视为异常，避免内存暴涨）。
@@ -620,7 +650,7 @@ fn collect_fonts(
             if !seen.insert(path.clone()) {
                 continue;
             }
-            let Some(bytes) = epub.read_file(&path) else {
+            let Some(bytes) = book.asset_bytes(&path) else {
                 bad += 1;
                 continue;
             };
@@ -742,7 +772,16 @@ fn chapter_images_range(ch: &Chapter, from: usize, to: usize) -> Vec<String> {
 }
 
 /// 目录拍平为一维列表，便于侧栏渲染
-pub fn flatten_toc(epub: &Epub) -> Vec<FlatToc> {
+pub fn flatten_toc(epub: &crate::epub::Epub) -> Vec<FlatToc> {
+    flatten_entries(epub.toc.as_slice())
+}
+
+/// 统一书籍抽象（EPUB / 各种单文件格式）的目录拍平。
+pub fn flatten_book_toc(book: &Book) -> Vec<FlatToc> {
+    flatten_entries(book.toc())
+}
+
+fn flatten_entries(entries: &[crate::epub::TocEntry]) -> Vec<FlatToc> {
     let mut out = Vec::new();
     fn walk(entry: &crate::epub::TocEntry, level: usize, out: &mut Vec<FlatToc>) {
         out.push(FlatToc {
@@ -754,7 +793,7 @@ pub fn flatten_toc(epub: &Epub) -> Vec<FlatToc> {
             walk(child, level + 1, out);
         }
     }
-    for e in &epub.toc {
+    for e in entries {
         walk(e, 0, &mut out);
     }
     out

@@ -1,0 +1,17 @@
+23:56:43 cfg moved -> C:\Users\Administrator\AppData\Roaming\Tencent\Marvis\User\oAN1i2cERMAtauteN6clMvdXuC2M\workspace\conv_7a048717ee79407a80817a0f157bbf47\temp\bench\cfg-bak-stress-after-235643
+23:56:43 hwnd=6422832 after 208 ms
+23:56:46 flip#20                alive=True hung=0 ws=174.8MB
+23:56:47 flip#40                alive=True hung=0 ws=178.9MB
+23:56:48 flip#60                alive=True hung=0 ws=180.6MB
+23:56:49 flip#80                alive=True hung=0 ws=182.2MB
+23:56:50 after-80-flips         alive=True hung=0 ws=182.3MB
+23:56:53 after-10-resizes       alive=True hung=0 ws=204.2MB
+23:56:55 after-theme-cycle      alive=True hung=0 ws=204.2MB
+23:56:56 after-column-toggle    alive=True hung=0 ws=203.8MB
+23:56:57 after-font-resize      alive=True hung=0 ws=203.5MB
+23:56:57 after-toc-toggle       alive=True hung=0 ws=203.1MB
+23:56:58 after-search-open      alive=True hung=0 ws=203.0MB
+23:56:58 after-esc              alive=True hung=0 ws=203.0MB
+23:56:59 after-end              alive=True hung=0 ws=201.7MB
+23:56:59 after-home             alive=True hung=0 ws=201.7MB
+23:57:01 after-next-chapter-x10 alive=True hung=0 ws=201.7MB

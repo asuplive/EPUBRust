@@ -125,7 +125,8 @@ fn decode_utf16(bytes: &[u8], little_endian: bool) -> String {
 
 /// 取文件名（含扩展名）。
 pub fn file_name(path: &str) -> String {
-    path.rsplit('/').next().unwrap_or(path).to_string()
+    // 同时按 '/' 与 '\\' 切分：zip 内部路径用 '/'，Windows 本地路径用 '\\'。
+    path.rsplit(['/', '\\']).next().unwrap_or(path).to_string()
 }
 
 /// 取去掉扩展名的文件名，用于章节标题兜底。
