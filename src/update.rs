@@ -50,7 +50,7 @@ pub struct UpdateState {
     pub auto_done: bool,
     /// 首次 tick 的界面时间，用于给自动检查留一点启动余量
     started_at: f64,
-    /// 蓝奏云分享页（用户可自填，默认空）
+    /// 蓝奏云分享页（出厂内置，见 `settings::DEFAULT_LANZOU_URL`，用户可改）
     pub lanzou: String,
 }
 
@@ -61,7 +61,7 @@ impl Default for UpdateState {
             rx: None,
             auto_done: false,
             started_at: 0.0,
-            lanzou: String::new(),
+            lanzou: crate::settings::DEFAULT_LANZOU_URL.to_string(),
         }
     }
 }

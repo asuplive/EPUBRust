@@ -123,6 +123,12 @@ pub struct Block {
     pub deco: Option<css::BoxFacts>,
     /// 行首前置小图（论坛头像）：与首行文字同行，图片垂直居中于首行。
     pub lead_img: Option<ImageRef>,
+    /// 本块必须另起一页：来自 Mobi7 私有空标签 `<mbp:pagebreak/>`。
+    ///
+    /// 这个标签在旧的 `strip_markup` 路径里被当成一次换行，等于把 Kindle 原书的
+    /// 强制分页彻底丢掉；KF8/Mobi7 里它是「本章内部分页点」的唯一表达方式，
+    /// 排版层必须按分页处理，而不是段落间距。
+    pub page_break_before: bool,
 }
 
 impl Block {
@@ -296,6 +302,7 @@ pub fn parse_chapter(
         depth: 0,
         heading: String::new(),
         dropped_blocks: 0,
+        pending_break: false,
     };
     ctx.walk(body);
     ctx.flush();
@@ -413,6 +420,8 @@ struct Ctx<'a> {
     in_li: usize,
     /// 被 `display:none` 丢弃的块数（供自检参考）
     dropped_blocks: usize,
+    /// 刚读到 `<mbp:pagebreak/>`，下一个产出的块要另起一页
+    pending_break: bool,
 }
 
 impl<'a> Ctx<'a> {
@@ -579,11 +588,17 @@ impl<'a> Ctx<'a> {
             keep_next: bs.keep_next,
             deco: bs.box_deco(),
             lead_img: lead,
+            page_break_before: bs.break_before,
         };
         self.push_block(block);
     }
 
-    fn push_block(&mut self, block: Block) {
+    fn push_block(&mut self, mut block: Block) {
+        // `<mbp:pagebreak/>` 是空元素，本身不产块；它标记的是「紧随其后的那个块」另起一页。
+        if self.pending_break && !block.is_empty_text() {
+            block.page_break_before = true;
+            self.pending_break = false;
+        }
         let idx = self.blocks.len();
         self.blocks.push(block);
         for name in self.pending_anchors.drain(..) {
@@ -715,6 +730,10 @@ impl<'a> Ctx<'a> {
         self.stack.push(elem);
         self.styles.push(st.clone());
         self.engine.apply(&self.stack, &mut st);
+        // Kindle 老引擎（Mobi7）没有 CSS，样式全部写在呈现属性上
+        // （`<font size/color>`、`align`、`bgcolor`）；KF8 也保留了这套写法。
+        // 属性优先级高于样式表、低于元素内联 `style`，与 Kindle 原生渲染一致。
+        apply_legacy_attrs(node, &mut st, self.opts.base_px);
         // 内联 `style="..."`（作者内联声明，优先级最高）
         if let Some(inline) = node.attr("style") {
             css::apply_inline(inline, &mut st, parent.font_px);
@@ -743,6 +762,12 @@ impl<'a> Ctx<'a> {
         match name {
             "script" | "style" | "head" | "title" | "meta" | "link" | "svg" | "object"
             | "iframe" | "audio" | "video" | "nav" => {}
+            // Kindle 私有分页点：`<mbp:pagebreak/>`（Mobi7 与 KF8 通用）。
+            // `node.local()` 会剥掉 `mbp:` 前缀返回 `pagebreak`，两种写法都认。
+            "pagebreak" | "mbp:pagebreak" => {
+                self.flush();
+                self.pending_break = true;
+            }
             "img" => self.styled(node, idx, rev, first, last, |s| s.image(node)),
             "br" => {
                 if !self.runs.is_empty() {
@@ -961,6 +986,7 @@ impl<'a> Ctx<'a> {
             keep_next: bs.keep_next,
             deco: bs.box_deco(),
             lead_img: None,
+            page_break_before: bs.break_before,
         }
     }
 
@@ -1035,21 +1061,27 @@ impl<'a> Ctx<'a> {
         if path.is_empty() {
             return;
         }
-        let width_pct = node
-            .attr("width")
-            .and_then(parse_pct)
-            .or_else(|| {
-                node.attr("style").and_then(|st| {
-                    let lower = st.to_ascii_lowercase();
-                    let pos = lower.find("width")?;
-                    let rest = &lower[pos + 5..];
-                    let rest = rest.trim_start().trim_start_matches(':').trim();
-                    let end = rest
-                        .find(|c: char| c == ';' || c.is_whitespace())
-                        .unwrap_or(rest.len());
-                    parse_pct(&rest[..end])
-                })
-            })
+        let width_attr = node.attr("width").map(|v| v.trim()).unwrap_or("");
+        // 只有带 `%` 的 width 才是「相对版心的宽度」。Mobi7 的 `<img width="44">`
+        // 是 CSS px（老 HTML 的像素宽度），过去被当成百分比，导致小图标被拉成
+        // 「44% 屏宽」、正文插图则一律顶满版心。
+        let attr_pct = if width_attr.ends_with('%') {
+            parse_pct(width_attr)
+        } else {
+            None
+        };
+        let style_pct = node.attr("style").and_then(|st| {
+            let lower = st.to_ascii_lowercase();
+            let pos = lower.find("width")?;
+            let rest = &lower[pos + 5..];
+            let rest = rest.trim_start().trim_start_matches(':').trim();
+            let end = rest
+                .find(|c: char| c == ';' || c.is_whitespace())
+                .unwrap_or(rest.len());
+            parse_pct(&rest[..end])
+        });
+        let width_pct = attr_pct
+            .or(style_pct)
             .map(|v| v.clamp(1.0, 100.0));
         self.flush();
         let bs = self.block_style.clone();
@@ -1061,8 +1093,26 @@ impl<'a> Ctx<'a> {
             (a, b) => a.or(b),
         };
         let facts = own.box_deco();
-        let w_em = own.width_em.or(own.height_em);
-        let h_em = own.height_em.or(own.width_em);
+        // 属性里的像素宽高换算成 em：只有图标级别的尺寸才固定，
+        // 正文插图继续交给排版层按版心等比缩放（Kindle 的表现也是等比缩放）。
+        let base_px = if self.opts.base_px > 4.0 {
+            self.opts.base_px
+        } else {
+            css::BASE_PX
+        };
+        let attr_em = |v: Option<&str>| -> Option<f32> {
+            let t = v?.trim().trim_end_matches(['p', 'x']).trim();
+            let px: f32 = t.parse().ok()?;
+            if px <= 0.0 {
+                return None;
+            }
+            let em = px / base_px;
+            if em <= 3.4 { Some(em) } else { None }
+        };
+        let attr_w = attr_em(Some(width_attr));
+        let attr_h = attr_em(node.attr("height"));
+        let w_em = own.width_em.or(attr_w).or(own.height_em);
+        let h_em = own.height_em.or(attr_h).or(own.width_em);
         // 楼里头像这类「宽度由样式表按 em 固定、常带边框圆角」的小图，
         // 应与紧随其后的楼层文字排在同一行，而不是各占一整块。
         let is_avatar = w_em.map(|w| w <= 4.0).unwrap_or(false)
@@ -1095,6 +1145,112 @@ fn parse_pct(s: &str) -> Option<f32> {
     let t = s.trim();
     let t = t.strip_suffix('%').unwrap_or(t);
     t.trim().parse::<f32>().ok()
+}
+
+/// 把 Kindle 老引擎的「呈现属性」折算进计算样式。
+///
+/// Mobi7 引擎不支持 CSS，字号、颜色、对齐、背景全部写在 HTML 属性里
+/// （`<font size="+1" color="#333">`、`<p align="center">`、`<body bgcolor>`）；
+/// KF8 文档也大量保留了这套老写法。这里按 Kindle 的解释规则换算，
+/// 优先级为「样式表 < 呈现属性 < 元素内联 style」。
+fn apply_legacy_attrs(node: &xmlparse::Node, st: &mut Style, base_px: f32) {
+    let base_px = if base_px > 4.0 { base_px } else { css::BASE_PX };
+    match node.local() {
+        "font" => {
+            if let Some(color) = node.attr("color").and_then(css::parse_color) {
+                st.color = Some(color);
+            }
+            if let Some(size) = node.attr("size") {
+                if let Some(px) = legacy_font_px(size, base_px) {
+                    st.font_px = px;
+                }
+            }
+            // `face` 指向 Mobi7 的字体名（如 "songti"），需要映射到系统字体链；
+            // 当前 Run 还没有字体族字段，留待字体链改造后接入。
+        }
+        // `<big>` / `<small>` 是 Mobi7 表达相对字号的主要手段
+        "big" => st.font_px = (st.font_px * 1.2).min(base_px * 3.0),
+        "small" => st.font_px = (st.font_px * 0.83).max(6.0),
+        _ => {}
+    }
+    // 对齐：Mobi7 的居中/右对齐几乎全靠 `align` 属性，UA 样式表默认是两端对齐，
+    // 若不覆盖，`<p align="center">` 会被排成正文。
+    if let Some(align) = node.attr("align") {
+        match align.trim().to_ascii_lowercase().as_str() {
+            "center" | "middle" => st.align = ALIGN_CENTER,
+            "right" => st.align = ALIGN_RIGHT,
+            "justify" => st.align = ALIGN_JUSTIFY,
+            "left" => st.align = css::ALIGN_LEFT,
+            _ => {}
+        }
+    }
+    if let Some(bg) = node.attr("bgcolor").and_then(css::parse_color) {
+        st.background = Some(bg);
+    }
+    // Mobi7 的块级呈现属性：`height` 是该段前的空白高度，`width` 是首行缩进。
+    // 老引擎不认 CSS，整本书的段距与中文首行缩进全靠这两个属性表达，
+    // 丢掉就会变成「所有段落顶格且无间距」的纯文本观感。
+    if let Some(h) = node.attr("height") {
+        if let Some(em) = legacy_len_em(h) {
+            st.margin_top_em = em;
+        }
+    }
+    if let Some(w) = node.attr("width") {
+        if let Some(em) = legacy_len_em(w) {
+            st.indent_em = em;
+        }
+    }
+}
+
+/// Mobi7 长度属性（`0pt` / `2em` / `12pt` / `2`）折算成 em。
+fn legacy_len_em(raw: &str) -> Option<f32> {
+    let t = raw.trim().to_ascii_lowercase();
+    if t.is_empty() {
+        return None;
+    }
+    let (num, unit) = if let Some(v) = t.strip_suffix("em") {
+        (v, "em")
+    } else if let Some(v) = t.strip_suffix("pt") {
+        (v, "pt")
+    } else if let Some(v) = t.strip_suffix("px") {
+        (v, "px")
+    } else {
+        (t.as_str(), "em")
+    };
+    let n: f32 = num.trim().parse().ok()?;
+    if !n.is_finite() || n < 0.0 {
+        return None;
+    }
+    Some(match unit {
+        // 1em = 12pt（Kindle 老引擎按正文字号 16px、1pt = 1/12em 折算）
+        "pt" => n / 12.0,
+        "px" => n / css::BASE_PX,
+        _ => n,
+    })
+}
+
+/// Kindle 老引擎的 7 档字号，3 号等于正文字号；`+n` / `-n` 是相对档位。
+fn legacy_font_px(size: &str, base_px: f32) -> Option<f32> {
+    /// 1..7 档相对正文字号的缩放，数值取自 Kindle 老引擎的实际渲染比例
+    const SCALE: [f32; 8] = [0.0, 0.70, 0.85, 1.0, 1.15, 1.32, 1.52, 1.75];
+    let t = size.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Some(rest) = t.strip_prefix('+') {
+        let n: f32 = rest.trim().parse().ok()?;
+        return Some((base_px * (1.0 + 0.15 * n)).clamp(6.0, base_px * 3.0));
+    }
+    if let Some(rest) = t.strip_prefix('-') {
+        let n: f32 = rest.trim().parse().ok()?;
+        return Some((base_px * (1.0 - 0.12 * n)).clamp(6.0, base_px * 3.0));
+    }
+    let n: i32 = t.parse().ok()?;
+    if (1..=7).contains(&n) {
+        Some((base_px * SCALE[n as usize]).max(6.0))
+    } else {
+        None
+    }
 }
 
 fn bullet_for(level: u8) -> &'static str {
@@ -1336,6 +1492,47 @@ mod tests {
 
     fn parse(html: &str, mode: usize) -> Chapter {
         parse_chapter(html, "OEBPS/text", "回退标题", &engine(mode), &ParseOpts::default())
+    }
+
+    #[test]
+    fn mobi7_font_size_shorthand_scales() {
+        // Mobi7 的 <font size> 只有 1–7 档，±n 相对基准字号
+        let base = 16.0f32;
+        assert!(legacy_font_px("7", base).unwrap() > legacy_font_px("3", base).unwrap());
+        assert!(legacy_font_px("1", base).unwrap() < base);
+        assert!(legacy_font_px("+2", base).unwrap() > base);
+        assert!(legacy_font_px("-1", base).unwrap() < base);
+        assert!(legacy_font_px("abc", base).is_none());
+    }
+
+    #[test]
+    fn mobi7_height_width_become_spacing_and_indent() {
+        // height 在 Mobi7 里表示段前空白，width 表示首行缩进
+        assert!((legacy_len_em("1em").unwrap() - 1.0).abs() < 1e-3);
+        assert!((legacy_len_em("12pt").unwrap() - 1.0).abs() < 1e-3);
+        assert!((legacy_len_em("2").unwrap() - 2.0).abs() < 1e-3);
+        assert!(legacy_len_em("-3").is_none());
+        assert!(legacy_len_em("").is_none());
+    }
+
+    #[test]
+    fn mobi7_pagebreak_marks_next_block() {
+        let html = r#"<html><body><p>甲</p><mbp:pagebreak/><p>乙</p></body></html>"#;
+        let ch = parse(html, 1);
+        let idx = ch.blocks.iter().position(|b| b.page_break_before).expect("应有分页块");
+        assert!(ch.blocks[idx].plain_text().contains('乙'));
+        assert!(!ch.blocks[0].page_break_before);
+    }
+
+    #[test]
+    fn mobi7_paragraph_attrs_reach_block() {
+        // 真实 Mobi7 书的段距/缩进就靠这两个属性，丢了正文会全部顶格
+        let html = r#"<html><body><p height="1em" width="0.5em">缩进段</p><p>普通段</p></body></html>"#;
+        let ch = parse(html, 1);
+        assert!((ch.blocks[0].margin_top_em - 1.0).abs() < 1e-3);
+        assert!((ch.blocks[0].indent_em - 0.5).abs() < 1e-3);
+        // 无属性段沿用样式模式的默认缩进，不被前一段的 width 牵连
+        assert!(ch.blocks[1].indent_em > ch.blocks[0].indent_em);
     }
 
     #[test]

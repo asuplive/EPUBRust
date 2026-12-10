@@ -384,6 +384,8 @@ pub struct Decls {
     border: Option<bool>,
     /// 段后不分页（`page-break-after: avoid`），用于标题不孤立在页尾
     keep_next: Option<bool>,
+    /// 段前强制分页（`page-break-before: always` / `break-before: page`）
+    break_before: Option<bool>,
     /// 百分比宽度上限（`width: 90%` / `max-width: 100%`），图片横向还原用
     width_pct: Option<f32>,
     /// 四条边框分别保留（论坛风的帖子框 / 标题下分隔线 / 虚线签名栏）
@@ -429,6 +431,7 @@ impl Decls {
             && self.pre.is_none()
             && self.border.is_none()
             && self.keep_next.is_none()
+            && self.break_before.is_none()
             && self.width_pct.is_none()
             && self.border_top.is_none()
             && self.border_right.is_none()
@@ -539,6 +542,9 @@ impl Decls {
         if let Some(k) = self.keep_next {
             st.keep_next = k;
         }
+        if let Some(b) = self.break_before {
+            st.break_before = b;
+        }
         if let Some(w) = self.width_pct {
             st.width_pct = Some(w.clamp(1.0, 100.0));
         }
@@ -633,6 +639,8 @@ pub struct Style {
     pub hidden: bool,
     /// 段后不分页（标题不孤立在页尾）
     pub keep_next: bool,
+    /// 段前强制分页（CSS `page-break-before: always`，Kindle KF8 常用）
+    pub break_before: bool,
     /// 百分比宽度上限（图片），None 表示沿用样书宽度
     pub width_pct: Option<f32>,
     /// 上内边距（em）
@@ -679,6 +687,7 @@ impl Default for Style {
             border: false,
             hidden: false,
             keep_next: false,
+            break_before: false,
             width_pct: None,
             pad_top_em: 0.0,
             pad_right_em: 0.0,
@@ -720,6 +729,7 @@ impl Style {
             border: false,
             hidden: false,
             keep_next: false,
+            break_before: false,
             width_pct: None,
             pad_top_em: 0.0,
             pad_right_em: 0.0,
@@ -1394,16 +1404,58 @@ fn book_sheet() -> Arc<Sheet> {
 
 // ------------------------------------------------------------------ 解析器
 
-/// 解析一张样式表
+/// 样式表所属的「渲染档案」：决定 Kindle 私有 `@media` 分支怎么取舍。
+///
+/// Kindle 书的样式表里常见 `@media amzn-kf8 { ... }` / `@media amzn-mobi { ... }`，
+/// 两者描述的是**同一本书在两套排版引擎下的不同外观**，混在一起用会互相覆盖，
+/// 所以必须按书的真实格式二选一，不能像普通屏幕样式那样全量生效。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MediaProfile {
+    /// 通用（EPUB / TXT / 用户自定义 CSS）：Kindle 私有分支一律忽略
+    #[default]
+    Screen,
+    /// KF8（AZW3）排版引擎：`amzn-kf8` 生效，`amzn-mobi` 丢弃
+    KindleKf8,
+    /// Mobi7 排版引擎：`amzn-mobi` 生效，`amzn-kf8` 丢弃
+    KindleMobi,
+}
+
+impl MediaProfile {
+    /// 把书里读到的格式描述映射成档案（未知格式按通用处理）
+    pub fn for_format(format: &str) -> MediaProfile {
+        match format {
+            "azw3" | "kf8" => MediaProfile::KindleKf8,
+            "mobi" => MediaProfile::KindleMobi,
+            _ => MediaProfile::Screen,
+        }
+    }
+}
+
+/// 解析一张样式表（通用档案）
 pub fn parse_sheet(src: &str) -> Sheet {
+    parse_sheet_for(src, MediaProfile::Screen)
+}
+
+/// 按指定渲染档案解析样式表。
+///
+/// 除了 `@media` 取舍不同，其余解析与 [`parse_sheet`] 完全一致，
+/// 因此同一份 Kindle CSS 可以在 KF8 / Mobi7 两条路径下得到两套互不干扰的规则集。
+pub fn parse_sheet_for(src: &str, profile: MediaProfile) -> Sheet {
     let mut sheet = Sheet::default();
     let chars: Vec<char> = src.chars().collect();
-    parse_rules(&chars, 0, chars.len(), &mut sheet, 0);
+    parse_rules(&chars, 0, chars.len(), &mut sheet, 0, profile);
     sheet.rebuild_index();
     sheet
 }
 
-fn parse_rules(chars: &[char], from: usize, to: usize, sheet: &mut Sheet, depth: usize) {
+fn parse_rules(
+    chars: &[char],
+    from: usize,
+    to: usize,
+    sheet: &mut Sheet,
+    depth: usize,
+    profile: MediaProfile,
+) {
     let mut i = from;
     let mut order = sheet.rules.len() as u32;
     while i < to {
@@ -1442,9 +1494,9 @@ fn parse_rules(chars: &[char], from: usize, to: usize, sheet: &mut Sheet, depth:
         if head.starts_with('@') {
             let lower = head.to_lowercase();
             if lower.starts_with("@media") {
-                if media_ok(&lower) {
+                if media_ok(&lower, profile) {
                     let body_chars: Vec<char> = body.chars().collect();
-                    parse_rules(&body_chars, 0, body_chars.len(), sheet, depth + 1);
+                    parse_rules(&body_chars, 0, body_chars.len(), sheet, depth + 1, profile);
                 }
             }
             continue;
@@ -1471,8 +1523,16 @@ fn parse_rules(chars: &[char], from: usize, to: usize, sheet: &mut Sheet, depth:
     }
 }
 
-/// `@media` 取舍：屏幕样式与通用样式生效，纯打印样式忽略
-fn media_ok(head: &str) -> bool {
+/// `@media` 取舍：屏幕样式与通用样式生效，纯打印样式忽略；
+/// Kindle 私有分支（`amzn-kf8` / `amzn-mobi`）只对对应档案生效，绝不混用。
+fn media_ok(head: &str, profile: MediaProfile) -> bool {
+    let kf8 = head.contains("amzn-kf8");
+    let mobi = head.contains("amzn-mobi");
+    if kf8 || mobi {
+        // `@media amzn-mobi, amzn-kf8` 会把两套分支写在一起，任一匹配即可
+        return (kf8 && profile == MediaProfile::KindleKf8)
+            || (mobi && profile == MediaProfile::KindleMobi);
+    }
     let has_print = head.contains("print");
     if !has_print {
         return true;
@@ -1827,9 +1887,18 @@ fn declare(d: &mut Decls, prop: &str, val: &str) {
                 d.family = Some(1);
             }
         }
-        "page-break-after" | "break-after" | "page-break-before" | "break-before" => {
+        "page-break-after" | "break-after" => {
             // 标题「段后避免分页」：避免标题孤零零留在页尾、正文翻到下一页
             d.keep_next = Some(low.contains("avoid"));
+        }
+        "page-break-before" | "break-before" => {
+            // 段前强制分页（Kindle KF8 排版里卷首/篇首大量使用）；
+            // `avoid` 只表示「尽量别在这里分页」，本引擎不做垂直均衡，忽略即可
+            let v = low.trim();
+            d.break_before = Some(
+                v.contains("always") || v.contains("page") || v.contains("left")
+                    || v.contains("right") || v.contains("recto") || v.contains("verso"),
+            );
         }
         "page-break-inside" | "break-inside" => {
             // 本引擎按行分页，块内不断页无法保证，识别后忽略（保持与原书一致的行数）
@@ -2072,7 +2141,7 @@ fn len_list(v: &str) -> Option<Vec<Len>> {
     if out.is_empty() { None } else { Some(out) }
 }
 
-fn parse_color(v: &str) -> Option<Color32> {
+pub fn parse_color(v: &str) -> Option<Color32> {
     let t = v.trim().trim_end_matches([';', ',']);
     let low = t.to_lowercase();
     if low == "transparent" || low == "inherit" || low == "currentcolor" {

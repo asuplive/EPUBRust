@@ -79,7 +79,7 @@ impl Default for Settings {
             auto_hide_bar: true,
             auto_update: true,
             last_update_check: 0,
-            lanzou_url: String::new(),
+            lanzou_url: DEFAULT_LANZOU_URL.to_string(),
         }
     }
 }
@@ -102,6 +102,11 @@ const LEGACY_LAYOUT: [(f32, f32, f32); 7] = [
     // 上一版出厂默认（墨高已到 18px、行距 30px，但仍比基准 15px 大一档的那一版）
     (16.0, 1.50, 54.0),
 ];
+
+/// 出厂内置的蓝奏云分享页（收录本版本发布包所在文件夹，无需用户自行填写）
+pub const DEFAULT_LANZOU_URL: &str = "https://wwr.lanzoui.com/b01i62ui6d";
+/// 蓝奏云分享页提取码（与上面的分享页配套）
+pub const LANZOU_CODE: &str = "9di0";
 
 /// 翻页方式：整屏翻页（默认）
 pub const PAGE_MODE_PAGED: u8 = 0;
@@ -158,6 +163,14 @@ impl Settings {
                         s.margin = d.margin;
                         if let Err(e) = s.save() {
                             return (s, Some(format!("默认排版参数迁移后保存失败：{e}")));
+                        }
+                    }
+                    // 蓝奏云地址迁移：旧配置里该字段为空（0.3.4 及更早），
+                    // 升级后自动补上内置分享页，用户已填过的地址一律保留。
+                    if s.lanzou_url.trim().is_empty() {
+                        s.lanzou_url = DEFAULT_LANZOU_URL.to_string();
+                        if let Err(e) = s.save() {
+                            return (s, Some(format!("蓝奏云地址迁移后保存失败：{e}")));
                         }
                     }
                     (s, None)

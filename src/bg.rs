@@ -168,6 +168,7 @@ impl Worker {
             book: None,
             chapters: ChapterCache::new(),
             book_css: Vec::new(),
+            media: css::MediaProfile::Screen,
             fixed_css: None,
             sizes: HashMap::new(),
             failed: HashSet::new(),
@@ -216,6 +217,8 @@ struct Inner {
     chapters: ChapterCache,
     /// 打开的书的样式表（manifest 里 text/css，已解析）。
     book_css: Vec<Arc<css::Sheet>>,
+    /// 样式渲染档案：Kindle 书按 KF8 / Mobi7 分流 `@media` 分支
+    media: css::MediaProfile,
     /// 固定版式专用样式索引（见 [`crate::fixed::MiniCss`]）。
     ///
     /// 整页图文书的 `Styles.css` 动辄上兆、几千条 `.tN/.fN/.fsN` 单类名规则，
@@ -300,13 +303,16 @@ impl Inner {
             .and_then(|b| decode_image(&self.ctx, "__cover", &b, COVER_EDGE))
             .map(|(_, tex, bytes)| (tex, bytes));
         let spine = book.spine().to_vec();
-        // 书内样式：manifest 里的 text/css 资源 + @font-face 字体（仅 EPUB 有）
+        // 样式档案：Kindle 书只让对应的私有 @media 分支生效（KF8 不看 amzn-mobi，反之亦然）
+        self.media = book.media_profile();
+        // 书内样式：manifest 里的 text/css 资源 + @font-face 字体
+        // （EPUB 来自 OPF，MOBI/AZW3 由格式层解析后登记成虚拟资源）
         let css_sources = collect_css(&mut book);
         let css_files = css_sources.len();
         let css_bytes = css_sources.iter().map(|(_, t)| t.len()).sum::<usize>();
         self.book_css = css_sources
             .iter()
-            .map(|(_, text)| Arc::new(css::parse_sheet(text)))
+            .map(|(_, text)| Arc::new(css::parse_sheet_for(text, self.media)))
             .collect();
         // 固定版式样式索引：只对「整页图文」类 EPUB 有用，其余书白白占内存，
         // 所以先看样式表里有没有绝对定位 / transform 这类版式特征再决定建不建。
@@ -503,7 +509,7 @@ impl Inner {
             if raw.trim().is_empty() {
                 None
             } else {
-                Some(Arc::new(css::parse_sheet(&raw)))
+                Some(Arc::new(css::parse_sheet_for(&raw, self.media)))
             }
         } else {
             None
@@ -627,7 +633,7 @@ pub(crate) fn collect_css<S: AssetSource + ?Sized>(book: &mut S) -> Vec<(String,
 
 /// 从样式表里提取 `@font-face`，读取 zip 内字体文件并做 SFNT 校验。
 /// 返回（可用字体列表，不可用字体数量）。
-fn collect_fonts<S: AssetSource + ?Sized>(
+pub(crate) fn collect_fonts<S: AssetSource + ?Sized>(
     book: &mut S,
     css_sources: &[(String, String)],
 ) -> (Vec<EmbeddedFace>, usize) {
@@ -646,6 +652,12 @@ fn collect_fonts<S: AssetSource + ?Sized>(
             }
             // src 里可能带 format("...") 尾巴，只取 url 部分
             let cleaned = strip_url(raw);
+            // Kindle KF8 书的 `@font-face` 常被出版社清洗成占位串
+            // （`url(XXXXXXXXXXXXXXXX)`、`url(@@@@)`、纯 `local("宋体")`），
+            // 这些不是「字体损坏」，直接跳过，不计入 bad，避免诊断噪音。
+            if is_placeholder_font_src(&cleaned) {
+                continue;
+            }
             let path = util::resolve_path(&dir, &cleaned);
             if !seen.insert(path.clone()) {
                 continue;
@@ -666,6 +678,27 @@ fn collect_fonts<S: AssetSource + ?Sized>(
         }
     }
     (out, bad)
+}
+
+/// 判断 `@font-face` 的 src 是否只是清洗后的占位串（不是真实字体路径）
+fn is_placeholder_font_src(src: &str) -> bool {
+    let t = src.trim();
+    if t.len() < 4 {
+        return true;
+    }
+    // 全是同一个字符反复出现：`XXXX...`、`@@@@`、`****`
+    let mut chars = t.chars();
+    let first = chars.next().unwrap_or(' ');
+    if t.chars().all(|c| c == first) {
+        return true;
+    }
+    // 没有目录分隔、也没有字体扩展名 → 不是书内资源（多为 local("宋体") 之类）
+    let lower = t.to_ascii_lowercase();
+    let has_sep = t.contains('/') || t.contains('\\');
+    let has_ext = [".ttf", ".otf", ".ttc", ".otc", ".woff", ".woff2"]
+        .iter()
+        .any(|e| lower.ends_with(e));
+    !has_sep && !has_ext
 }
 
 /// 从 `url(xxx) format("truetype")` 之类的写法里取出路径

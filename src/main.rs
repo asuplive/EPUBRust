@@ -114,6 +114,64 @@ fn main() {
         std::process::exit(code);
     }
 
+    if let Some(i) = args.iter().position(|a| a == "--raw") {
+        let target = args.get(i + 1).map(|s| s.trim_matches('"').to_string());
+        let out = args.get(i + 2).map(|s| s.trim_matches('"').to_string());
+        let code = match (target, out) {
+            (Some(t), Some(o)) => selftest::dump_raw(std::path::Path::new(&t), std::path::Path::new(&o)),
+            _ => {
+                println!("用法: epubrust --raw <file> <out.html>");
+                2
+            }
+        };
+        std::process::exit(code);
+    }
+
+    if let Some(i) = args.iter().position(|a| a == "--text") {
+        let target = args.get(i + 1).map(|s| s.trim_matches('"').to_string());
+        let out = args.get(i + 2).map(|s| s.trim_matches('"').to_string());
+        let code = match (target, out) {
+            (Some(t), Some(o)) => {
+                selftest::dump_text(std::path::Path::new(&t), std::path::Path::new(&o))
+            }
+            _ => {
+                println!("用法: epubrust --text <file> <out.txt>");
+                2
+            }
+        };
+        std::process::exit(code);
+    }
+
+    if let Some(i) = args.iter().position(|a| a == "--html") {
+        let target = args.get(i + 1).map(|s| s.trim_matches('"').to_string());
+        let out = args.get(i + 2).map(|s| s.trim_matches('"').to_string());
+        let code = match (target, out) {
+            (Some(t), Some(o)) => {
+                selftest::dump_html(std::path::Path::new(&t), std::path::Path::new(&o))
+            }
+            _ => {
+                println!("用法: epubrust --html <file> <out.html>");
+                2
+            }
+        };
+        std::process::exit(code);
+    }
+
+    if let Some(i) = args.iter().position(|a| a == "--flatlayout") {
+        let target = args.get(i + 1).map(|s| s.trim_matches('"').to_string());
+        let out = args.get(i + 2).map(|s| s.trim_matches('"').to_string());
+        let code = match (target, out) {
+            (Some(t), Some(o)) => {
+                selftest::flat_layout(std::path::Path::new(&t), std::path::Path::new(&o))
+            }
+            _ => {
+                println!("用法: epubrust --flatlayout <file> <out.md>");
+                2
+            }
+        };
+        std::process::exit(code);
+    }
+
     if let Some(i) = args.iter().position(|a| a == "--layout") {
         let target = args.get(i + 1).map(|s| s.trim_matches('"').to_string());
         let code = match target {
@@ -239,7 +297,8 @@ fn main() {
     // 截图脚本都难以判断文字与插图的相对位置是否还原正确。
     let maximized = std::env::var("EPUBRUST_MAX").map(|v| v == "1").unwrap_or(false);
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("Epub Reader")
+        // 标题栏带上版本号，便于用户直接确认自己跑的是哪一版
+        .with_title(format!("Epub Reader {}", env!("CARGO_PKG_VERSION")))
         .with_app_id("Epub Reader")
         .with_inner_size(size)
         .with_min_inner_size([620.0, 460.0])

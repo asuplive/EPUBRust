@@ -1,6 +1,6 @@
 [package]
 name = "epubrust"
-version = "0.3.4"
+version = "0.3.6"
 edition = "2024"
 rust-version = "1.85"
 description = "Epub Reader - a fast, keyboard-driven multi-format ebook reader for Windows"
@@ -16,6 +16,8 @@ rfd = { version = "0.15", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 encoding_rs = "0.8"
+# MOBI / AZW3 的内嵌字体记录、KF8 资源记录都用 zlib 压缩，需要原生 inflate
+flate2 = "1"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",

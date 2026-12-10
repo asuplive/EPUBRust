@@ -41,6 +41,8 @@ pub struct Builder {
     /// (章节标题, 目录层级（从 0 开始）, HTML)
     chapters: Vec<(String, usize, String)>,
     files: HashMap<String, Vec<u8>>,
+    manifest: Vec<(String, String, String)>,
+    media: crate::css::MediaProfile,
     cover: Option<Vec<u8>>,
     lazy: Option<Lazy>,
 }
@@ -53,9 +55,16 @@ impl Builder {
             author: String::new(),
             chapters: Vec::new(),
             files: HashMap::new(),
+            manifest: Vec::new(),
+            media: crate::css::MediaProfile::Screen,
             cover: None,
             lazy: None,
         }
+    }
+
+    /// 设定渲染档案（KF8 / Mobi7），决定 Kindle 私有 `@media` 分支的取舍。
+    pub fn media(&mut self, media: crate::css::MediaProfile) {
+        self.media = media;
     }
 
     pub fn author(&mut self, author: impl Into<String>) {
@@ -84,6 +93,26 @@ impl Builder {
     pub fn asset(&mut self, key: impl Into<String>, bytes: Vec<u8>) -> String {
         let key = key.into();
         self.files.insert(key.clone(), bytes);
+        key
+    }
+
+    /// 登记一个「可被样式/字体收集器读到」的资源：等价于 EPUB manifest 的一条。
+    ///
+    /// MOBI/AZW3 没有 OPF，但书内 CSS 与内嵌字体也要参与层叠与字体链，
+    /// 所以这里同时写进资源表和清单，让 `book.manifest()` 能像 EPUB 一样被遍历。
+    pub fn document(
+        &mut self,
+        key: impl Into<String>,
+        media_type: impl Into<String>,
+        bytes: Vec<u8>,
+    ) -> String {
+        let key = key.into();
+        self.files.insert(key.clone(), bytes);
+        if !self.manifest.iter().any(|(_, p, _)| p == &key) {
+            // 与 EPUB manifest 保持同一元组约定：(id, path, media-type)
+            let id = format!("doc{}", self.manifest.len() + 1);
+            self.manifest.push((id, key.clone(), media_type.into()));
+        }
         key
     }
 
@@ -122,6 +151,8 @@ impl Builder {
             toc,
             cover: self.cover,
             files,
+            manifest: self.manifest,
+            media: self.media,
             lazy: self.lazy,
             cache_bytes: 0,
         })

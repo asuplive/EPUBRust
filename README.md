@@ -17,7 +17,8 @@ AIGC:
 
 用 Rust 编写的 Windows 桌面电子书阅读器，专注四种主力格式（EPUB / TXT / MOBI / AZW3，另支持拖入 `.lnk` 快捷方式），全部纯 Rust 解析、零外部组件、发布即单个 exe。自绘分页渲染、快捷键优先、单栏 / 双栏同屏、5 套成套主题，追求"打开即读、翻页即走"的轻量体验。
 
-- 版本：0.3.4（修复 MOBI / AZW3 报「PDB 记录偏移顺序异常」打不开的问题；修复 TXT 目录斜形缩进；格式收敛为 EPUB / TXT / MOBI / AZW3，取消 PDF / DjVu 等格式与全部外部组件，发布单个 exe）
+- 版本：0.3.6（MOBI / AZW3 内核改造：分离 Mobi7 / KF8 两条正文流，图片 / 内嵌字体 / CSS 真正登记进 FlatBook，Kindle 私有 `@media amzn-kf8` / `amzn-mobi` 严格隔离，Mobi7 旧式呈现属性（`font` / `align` / `height` / `width`）与 `<mbp:pagebreak/>`、CSS `page-break-before` 接入排版树；新增 `--flatlayout` 排版树诊断入口；详见 [UPDATE_0.3.6.md](UPDATE_0.3.6.md)）
+- 上一版：0.3.5（补全 MOBI / AZW3 的 PalmDOC 记录尾部裁剪与 HUFF/CDIC 解压，正文零替换字符；AZW3 按书内 `<h1>`~`<h6>` 恢复真实目录；版本号在窗口标题 / 欢迎页 / 设置窗口 / 帮助窗口可见，蓝奏云分享页与提取码已内置）
 - 协议：MIT（见 [LICENSE](LICENSE)）
 - 项目主页：<https://github.com/asuplive/EPUBRust>
 - 技术栈：Rust 2024 edition（MSRV 1.85）+ [eframe/egui 0.38](https://github.com/emilk/egui)（glow 后端）
@@ -30,6 +31,7 @@ AIGC:
 | --- | --- |
 | 多格式支持 | 4 种扩展名：`epub` / `txt` / `mobi` / `azw3`，另加 `.lnk` 快捷方式（解析真实目标后按目标格式打开）。**全部为纯 Rust 解析，不依赖任何外部 dll / exe，发布即单个 exe**。所有格式统一产出排版 Block 管线可消费的章节，因而共用分页、双栏、主题、快捷键、目录、进度、位置记忆 |
 | 格式解析（EPUB） | EPUB 2 / EPUB 3；zip 容器 → `META-INF/container.xml` → OPF（`manifest` / `spine` / `metadata`）；目录优先读 `nav.xhtml`，回退 `toc.ncx`（支持多级缩进）；封面、书名、作者、语言；按 spine 顺序渲染章节 |
+| 格式解析（MOBI / AZW3） | PDB / PRC 容器按记录表拆分；`BOUNDARY` 区分 Mobi7 与 KF8 两条正文流（纯 KF8 单版本包 `boundary == 1` 同样正确）；PalmDOC 与 HUFF/CDIC 解压、zlib 资源；图片（裸 JPEG / PNG / GIF / BMP，含尾部 padding 裁剪）、内嵌字体（sfnt）、书内 CSS（含 FDST 样式流）登记为 FlatBook 资源；`@media amzn-kf8` / `amzn-mobi` 按书格式严格隔离；Mobi7 旧式呈现属性与 `<mbp:pagebreak/>` 进入排版树；DRM 加密直接给中文提示 |
 | 渲染 | egui 自绘文本分页，**不内嵌任何浏览器/WebView**；保留标题层级、段落、引用、有序/无序列表（含嵌套与序号）、表格、代码块、分隔线、图片（等比缩放、按可用宽度约束）；粗体/斜体/下划线/删除线/上下标/小字等行内样式；链接可点击（外链交系统浏览器、内链跳锚点） |
 | 样式 | 内置迷你 CSS 引擎：**原书样式 / 多看样式 / 标准书籍样式 / 标准 HTML 样式 / 自定义 CSS** 五种模式（`Ctrl+Shift+1`–`5`），支持书内 CSS（manifest + 章节 `<style>` + 元素 `style=""`）、`@media` / `@font-face`、层叠与继承；样式面板可实时微调字号系数、段间距、首行缩进、对齐，并可开关书内 CSS 与内嵌字体（设计参考 KOReader，详见第 5 章）。多看样式侧重还原 2em 首行缩进、1.8 行高、0.7em 段距、标题/引用/诗歌/目录/脚注独立样式、中文标点禁则、Windows 中文字体回退链、图片居中不拉伸、低调链接，并兼容 `duokan-footnote-*` 脚注标记 |
 | 分页 | 文本用 `LayoutJob` 一次性排版后按列高切片，只有被切断的尾部文字在下一页重排；仅在「章节切换 / 窗口尺寸变化 / 字号行距变化 / 主题变化 / 样式模式或样式微调变化」时重排，滚轮与重绘不触发重新解析 |
@@ -67,7 +69,7 @@ EPUBRust/
    ├─ formats/           # 各格式读取器，统一产出 Block 管线可消费的章节
    │  ├─ mod.rs          # 格式注册与 open() 分派、目录树生成（toc_entries）
    │  ├─ plain.rs        # TXT（编码自动识别 / 章节切分 / 空行分段）
-   │  └─ palm.rs         # MOBI / AZW3（PDB 容器 + PalmDoc 解压 + KF8 正文抽取）
+   │  └─ palm.rs         # MOBI / AZW3（PDB 容器 + PalmDoc / HUFF 解压 + Mobi7 / KF8 分流 + 图片字体 CSS 登记）
    ├─ xmlparse.rs        # 容错 XML/XHTML 解析器（命名空间无关，供 OPF 与章节复用）
    ├─ css.rs             # 迷你 CSS 引擎：选择器/层叠/继承/单位/at 规则 + 两份内置基线样式
    ├─ html.rs            # 章节 XHTML → 排版块（Block）语义抽取，按 CSS 计算样式产出 Run/Block
@@ -232,8 +234,8 @@ v0.3.0、v0.2.1 与更早的交付二进制 `output\EPUBRust\Epub Reader 0.3.0.e
 | --- | --- | --- | --- | --- |
 | `epub` | EPUB 2 / 3 | `epub.rs`（zip → container.xml → OPF） | 有（nav / ncx，支持多级） | 原有行为不变 |
 | `txt` | 纯文本 | `formats/plain.rs` | 有（章节标题行，平铺一级） | BOM / UTF-16 / UTF-8 / GB18030 编码自动识别；按「第 X 章 / 卷 / 回」等标题行切章，空行分段；标题行允许「第 3 章」这类带空格写法，英文 `CHAPTER I.` 末尾句号不再被误判成正文句子 |
-| `mobi` | Mobipocket 6 / 7 | `formats/palm.rs` | 有（章节标题行，平铺一级） | PDB 记录表按「n 条记录、无结尾哨兵」正确解析后拼接 PalmDoc 解压文本，剥离 HTML 片段后走与 TXT 相同的切章；DRM 加密文件给明确中文提示 |
-| `azw3` | KF8 | `formats/palm.rs` | 有（章节标题行，平铺一级） | KF8 的 skeleton + fragment 正文拼成完整文本流后同样按标题行切章，与 MOBI6 的目录形态保持一致 |
+| `mobi` | Mobipocket 6 / 7 | `formats/palm.rs` | 有（章节标题行，平铺一级） | 正文保留 HTML 标签（不再 `strip_markup`），图片按 `recindex` 换算记录号后重写为 `res/img/*.jpg` 并登记进 FlatBook；`<font size/color>`、`<b>`、`align`、`<p height width>` 折算成块级/行内样式；`<mbp:pagebreak/>` 产生真实分页；`first_image` / `first_resource` 作为「正文记录到此为止」的兜底；DRM 加密文件给明确中文提示 |
+| `azw3` | KF8 | `formats/palm.rs` | 有（章节标题行，平铺一级） | KF8 skeleton + fragment 拼成文本流后按标题行切章；FDST 样式流抽成 `res/style0001.css` 走 CSS 引擎，`kindle:embed:` 图片与 `@font-face` 字体登记为资源；`kindle:pos:fid:` 与 `<p aid="...">` 标记保留，与 Mobi7 的目录形态保持一致 |
 | `.lnk` | Windows 快捷方式 | `lnk.rs` | 跟随目标 | 纯 Rust 解析 Shell Link 二进制，解析到真实目标后按目标扩展名走同一打开链路 |
 
 **已取消的格式（v0.3.4）**：PDF、DjVu、XPS、CHM、DOC、FB2 / FB3、ODT、RTF、HTML、CBZ / CBT / CB7、PDB 一律不再支持，打开时状态栏直接给中文提示「0.3.4 起已取消 X 格式支持，现在只支持 epub / txt / mobi / azw3。」。取消这些格式换来的是**零外部组件 + 单文件发布**：exe 内不再有 `pdfium.dll` 动态加载、也不再调用 `ddjvu.exe`。
@@ -261,7 +263,7 @@ v0.3.0、v0.2.1 与更早的交付二进制 `output\EPUBRust\Epub Reader 0.3.0.e
 | | 样式微调入口 | 与样式面板同源（字号系数、段间距、缩进、对齐） | 跟随样式表 |
 | 在线更新 | 自动检查更新 | `auto_update` | 开 |
 | | 检查更新 / GitHub 仓库 / 最新版本下载页 / 蓝奏云下载页 | — | — |
-| | 蓝奏云备用地址 | `lanzou_url` | 空（可自行填写） |
+| | 蓝奏云备用地址 | `lanzou_url` | 出厂内置 `https://wwr.lanzoui.com/b01i62ui6d`（提取码 `9di0`，可改为自己的分享地址） |
 | 文件关联 | 当前状态、设为 EPUB 默认打开程序、移除关联 | 注册表 HKCU（见 4.11） | 未接管 |
 | 其他 | 恢复默认设置 | 重置为出厂默认并重排 | — |
 
@@ -289,7 +291,7 @@ v0.3.0、v0.2.1 与更早的交付二进制 `output\EPUBRust\Epub Reader 0.3.0.e
 | 自动检查 | `auto_update` 开启时，启动 3 秒后检查一次；距上次检查超过 24 小时才再次检查，同一进程只自动检查一次 |
 | 手动检查 | 工具栏「更新」按钮或设置窗口「检查更新」：立即查询并写入 `last_update_check` |
 | 结果呈现 | 设置窗口内显示当前版本 / 远程最新版本 / 状态（已是最新、有新版本、查询失败原因）；有新版本时右下角弹出提示条（查看 / 忽略） |
-| 备用下载 | GitHub 不可达时，蓝奏云下载页按钮打开 `lanzou_url`（可在设置里填写自己的分享地址） |
+| 备用下载 | GitHub 不可达时，蓝奏云下载页按钮打开 `lanzou_url`；出厂内置 `https://wwr.lanzoui.com/b01i62ui6d`，提取码 `9di0`（设置窗口内有「复制提取码」按钮），可在设置里填写自己的分享地址，留空则隐藏按钮 |
 
 ### 4.10 设为 EPUB 默认打开程序（v0.3.3）
 
@@ -399,7 +401,7 @@ v0.3.0、v0.2.1 与更早的交付二进制 `output\EPUBRust\Epub Reader 0.3.0.e
 
 ## 6. 自测结果
 
-> 说明：6.1–6.11 是各历史版本当时的实测记录，其中的项数、格式清单与外部组件说明反映当时状态；v0.3.4 的当前结果见 6.12。
+> 说明：6.1–6.11 是各历史版本当时的实测记录，其中的项数、格式清单与外部组件说明反映当时状态；v0.3.4 的结果见 6.12，v0.3.5 见 [UPDATE_0.3.5.md](UPDATE_0.3.5.md)，**v0.3.6 的当前结果见 6.13**。
 
 ### 6.1 无窗口自检（`--selftest`）
 
@@ -934,6 +936,45 @@ v0.3.1 / v0.3.0 / v0.2.1 / 无版本号的旧 exe 全部原样保留，未被覆
 
 **本轮改动文件**：`src/formats/palm.rs`（PDB 记录表项数与哨兵偏移修正、`strip_markup` 改为标签扫描式块级换行、AZW3 复用标题行切章、空章与重复标题跳过）、`src/formats/plain.rs`（英文标题末尾句号、带空格中文序号、空章跳过、无有效章节时回退分块）、`src/formats/mod.rs`（`toc_entries` 终止条件与首层基准修正、模块收敛为 `palm` / `plain`）、`src/book.rs`（`SUPPORTED_EXTS` 收敛、`Lazy` 去掉 SevenZ / Pdf / Djvu、`Book::open` 对已取消格式给中文提示、`sniff` 只认 `BOOKMOBI`）、`src/app.rs`（打开对话框过滤器）、`src/samples.rs`（样本生成收敛为 4 个）、`src/selftest.rs`（自检清单收敛、`open_probe`）、`src/main.rs`（`--open` 入口、移除 `--render-page`）、`Cargo.toml`（0.3.4、删除 `sevenz-rust` / `libchm` / `cfb` / `libloading`）、`assets/app.rc`（0.3.4.0）、`README.md`、`UPDATE_0.3.4.md`。
 
+### 6.13 v0.3.6 实测（MOBI / AZW3 内核改造：样式、图片、内嵌字体、Mobi7/KF8 私有语义）
+
+**构建**：GNU 工具链 `stable-x86_64-pc-windows-gnu`，`cargo build --release --offline --target x86_64-pc-windows-gnu`，耗时约 1 分 26 秒（增量），0 error。Win7 版另按 `x86_64-win7-windows-gnu` + `-Z build-std=std,panic_abort` 构建，并把静态导入 `combase.dll!CoTaskMemFree` 重定向为 `ole32.dll!CoTaskMemFree`。
+
+| 交付物 | 大小 | SHA256 |
+| --- | --- | --- |
+| `Epub Reader 0.3.6.exe` | 9,679,360 B | `5F58BC052C56802DD57D110EDDA79DC890EF302695A1C2A532B19E7ABBDB70D1` |
+| `Epub Reader 0.3.6-win7.exe` | 9,858,048 B | `81B1D55A5B1B5D1F5F8A6CF21AF676DD44918EAB2219BC808E2C77547CF509BE` |
+
+**自检**：`--selftest samples\sample-zh.epub` → **总计 95 项，通过 95，失败 0**，耗时 252 ms（Win7 版 295 ms）。0.3.6 专段：
+
+| 自检项 | 结果 |
+| --- | --- |
+| Kindle 私有 `@media` 严格隔离（amzn-kf8 / amzn-mobi） | PASS，kf8 取红、mobi 取绿，互不串色 |
+| Mobi7 呈现属性进入排版树（size/color/b/align/height/width） | PASS，标题居中 + 2em 字号 + 1em 段距，正文缩进按 `width` 落地 |
+| `mbp:pagebreak` 产生真实分页（Mobi7 私有语义） | PASS，pages 1 → 2，断页块正文「分页之后」 |
+| CSS `page-break-before` 产生真实分页（KF8 卷首/篇首） | PASS，pages 1 → 2 |
+| AZW3 打开与阅读（含 `boundary == 1` 修复） | PASS，2 章 / 目录 2 条 / 首章「卷首」 |
+
+**单元测试**：`cargo test` → **52 passed / 0 failed**，本轮新增 4 项：`mobi7_font_size_shorthand_scales`、`mobi7_height_width_become_spacing_and_indent`、`mobi7_pagebreak_marks_next_block`、`mobi7_paragraph_attrs_reach_block`。
+
+**真实书排版树实测**（`--flatlayout`，release 二进制）：
+
+| 文件 | 打开 | 章节 | 块 | 缩进块 | 粗体 / 带色 / 非默认字号 run | 图片块 / 图片资源 | 分页 | 强制分页块 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `成功就靠.mobi`（Mobi7，PDB 169 记录，`first_image=100`） | OK 65.4 ms | 32 | 2462 | 2086 | 314 / 65 / 480 | 63 / 64 | 217 页 | 31 |
+| `微信帝国：张小龙的内争与外伐.azw3`（KF8，PDB 50 记录，有 FDST） | OK 23.3 ms | 6 | 150 | 134 | 0 / 12 / 147 | 2 / 2 | 16 页 | 0 |
+
+- MOBI 的 31 个强制分页块与正文里 31 处 `<mbp:pagebreak/>` 逐一对上；缩进块 2086 说明 Mobi7 的 `<p width>` 已折算成真实首行缩进，不再是整本同一样式。
+- AZW3 的 FDST 样式流已抽成 `res/style0001.css`（CITIC 中文电子书样式表），`href="kindle:pos:fid:..."`、`<p aid="...">` 等 KF8 私有标记原样保留；`@font-face` 里的清洗占位串不再被误判成损坏字体（`bad_fonts=0`）。
+- 图片块 63 与图片资源 64 的差异来自 1 张段首 lead image（头像类小图并入行内，不单独成块），不是丢图；`--html` 导出中 64 个 `<img>` 与 `imgs_ok` 完全一致。
+
+**结构导出核验**（`--html`）：
+
+- MOBI：`format=MOBI media=mobi spine=32 files=97`，`res/img` 引用 129 处、`<font>` 493 处、`pagebreak` 31 处。
+- AZW3：`format=AZW3 media=kf8 spine=6 files=10 manifest=1`，`res/img` 5 处、`res/style` 2 处。
+
+**本轮改动文件**：`src/formats/palm.rs`、`src/css.rs`、`src/html.rs`、`src/book.rs`、`src/bg.rs`、`src/pagination.rs`、`src/selftest.rs`、`src/main.rs`、`src/formats/mod.rs`、`Cargo.toml`、`assets/app.rc`、`README.md`、`UPDATE_0.3.6.md`。
+
 ---
 
 ## 7. 性能优化（实测对比）
@@ -1020,7 +1061,7 @@ $env:EPUBRUST_BENCH = "1"       # 打开后在 stderr 打印阶段耗时
 13. **内存基线**：受系统 CJK 字体影响，空载工作集约 125 MB（其中三款系统字体常驻约 44 MB）；实测数据见第 7 节与 `perf/perf-log.md`。
 14. **拖放与权限**：程序以管理员身份运行时，Windows UIPI 会阻止来自资源管理器（普通权限进程）的拖放，这是系统层面限制，程序无法绕过；此时状态栏会提示改用 `Ctrl+O`。拖放相关链路由自检第 36–40 项覆盖，真实鼠标拖放需在非管理员权限下人工验证。
 15. **格式覆盖边界（v0.3.4 收敛为四种）**：`epub` / `txt` / `mobi` / `azw3` 全部纯 Rust 实现，无外部解码器——
-    - `mobi` / `azw3`：支持 PalmDoc 与 HUFF-CDIC 解压、EXTH 元数据；**不支持 DRM（加密书会给出解密失败提示）**。章节按正文里的标题行切分（与 TXT 同一套规则），`azw3` 的 KF8 `skeleton` / `fragment` 只做文本拼接，未做 CSS 与版式还原，个别商业书的排版细节可能丢失。
+    - `mobi` / `azw3`：支持 PalmDoc 与 HUFF-CDIC 解压、EXTH 元数据；**不支持 DRM（加密书会给出解密失败提示）**。章节按正文里的标题行切分（与 TXT 同一套规则）。**v0.3.6 起**：正文保留 `b` / `font` / `align` / `height` / `width` 等样式语义，图片、内嵌 sfnt 字体与书内 CSS（含 KF8 的 FDST 样式流）登记进 FlatBook，`@media amzn-kf8` / `amzn-mobi` 按书格式隔离，`<mbp:pagebreak/>` 与 CSS `page-break-before` 产生真实分页；但 KF8 的 `skeleton` / `fragment` 未做逐段完整重建，WOFF / WOFF2 内嵌字体不支持，依赖 `float` / `columns` / `position` 的复杂版式仍会退化。
     - `txt`：编码识别覆盖 BOM / UTF-8 / UTF-16 / GB18030，其余单字节编码（如 Big5）可能乱码；章节按「第 X 章 / 卷 / 部 / 回」等标题行推断，非该命名的文本按约 6000 字分块。
     - `.lnk`：解析 Shell Link 二进制（IDList / LinkInfo / 相对路径 / 环境变量）；若快捷方式指向的目标已被移动或删除、或需要 UAC 提权的目标，会给出中文提示而不是崩溃。
     - **已取消的格式**：PDF、DjVu、XPS、CHM、DOC、FB2 / FB3、ODT、RTF、HTML、CBZ / CBT / CB7、PDB 在 v0.3.4 全部移除（源码模块一并删除），打开时只给中文提示。取消这些格式的目的就是换取零外部组件与单文件发布。

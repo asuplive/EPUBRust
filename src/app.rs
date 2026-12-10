@@ -1073,7 +1073,8 @@ impl ReaderApp {
         self.settings.touch_recent(&meta.path, &meta.title);
         self.persist(true);
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
-            "Epub Reader — {}",
+            "Epub Reader {} — {}",
+            update::current_version(),
             meta.title
         )));
         bench_log(&format!(
@@ -3740,6 +3741,7 @@ impl ReaderApp {
         let assoc_default = self.assoc_is_default;
         let cur_ver = update::current_version().to_string();
         let mut do_check = false;
+        let mut copy_code = false;
         let mut do_assoc = false;
         let mut do_unassoc = false;
         let mut open_style = false;
@@ -3769,7 +3771,7 @@ impl ReaderApp {
             _ => None,
         };
 
-        let shown = egui::Window::new("设置")
+        let shown = egui::Window::new(format!("设置 — 版本 {cur_ver}"))
             .open(&mut open)
             .default_width(520.0)
             .default_pos(Pos2::new(330.0, 70.0))
@@ -3884,10 +3886,21 @@ impl ReaderApp {
                             ui.label("蓝奏云地址");
                             ui.add(
                                 egui::TextEdit::singleline(&mut lanzou)
-                                    .desired_width(320.0)
-                                    .hint_text("https://xxx.lanzou…（可留空）"),
+                                    .desired_width(300.0)
+                                    .hint_text("https://xxx.lanzou…（留空则隐藏按钮）"),
                             );
+                            if ui
+                                .small_button("复制提取码")
+                                .on_hover_text(format!("提取码 {}", settings::LANZOU_CODE))
+                                .clicked()
+                            {
+                                copy_code = crate::clipboard::set_text(settings::LANZOU_CODE);
+                            }
                         });
+                        ui.label(muted(&format!(
+                            "蓝奏云提取码：{}（打开分享页后按提示填入；下载不限速，内容与 GitHub 发布页一致）",
+                            settings::LANZOU_CODE
+                        )));
                         ui.label(muted(
                             "自动更新 = 自动检查并提示新版本，不会静默替换正在运行的程序；更新包请从上面的下载页获取。",
                         ));
@@ -3931,6 +3944,9 @@ impl ReaderApp {
         }
         if !open {
             self.show_settings = false;
+        }
+        if copy_code {
+            self.toast_ok(format!("已复制蓝奏云提取码 {}", settings::LANZOU_CODE));
         }
         if open_style {
             self.show_style = true;
@@ -4182,7 +4198,8 @@ impl ReaderApp {
             return;
         }
         let mut open = true;
-        let shown = egui::Window::new("快捷键与说明")
+        let lanzou = self.settings.lanzou_url.trim().to_string();
+        let shown = egui::Window::new(format!("快捷键与说明 — 版本 {}", update::current_version()))
             .open(&mut open)
             .default_width(430.0)
             .default_pos(Pos2::new(340.0, 90.0))
@@ -4190,9 +4207,12 @@ impl ReaderApp {
             .resizable(true)
             .show(ctx, |ui| {
                 ui.label(
-                    egui::RichText::new("Epub Reader Rust 版本")
-                        .color(theme.heading)
-                        .strong(),
+                    egui::RichText::new(format!(
+                        "Epub Reader Rust 版本 {}",
+                        update::current_version()
+                    ))
+                    .color(theme.heading)
+                    .strong(),
                 );
                 ui.label(
                     egui::RichText::new("纯 Rust 自绘 EPUB 阅读器")
@@ -4204,6 +4224,16 @@ impl ReaderApp {
                         .color(theme.muted)
                         .size(12.0),
                 );
+                if !lanzou.is_empty() {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "蓝奏云: {lanzou}（提取码 {}）",
+                            settings::LANZOU_CODE
+                        ))
+                        .color(theme.muted)
+                        .size(12.0),
+                    );
+                }
                 ui.add_space(6.0);
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
@@ -4329,6 +4359,11 @@ impl ReaderApp {
                     ui.label(
                         egui::RichText::new("Rust 编写的极速 EPUB 阅读器 · 单/双栏 · 五套主题")
                             .size(14.0)
+                            .color(theme.muted),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!("版本 {}", update::current_version()))
+                            .size(12.0)
                             .color(theme.muted),
                     );
                     ui.add_space(14.0);

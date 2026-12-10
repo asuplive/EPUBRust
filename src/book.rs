@@ -95,6 +95,14 @@ pub struct FlatBook {
     pub cover: Option<Vec<u8>>,
     /// 资源表：章节 HTML 与体积可控的图片
     pub files: HashMap<String, Vec<u8>>,
+    /// 资源清单（路径、媒体类型、属性），供书内 CSS / 字体收集复用 EPUB 的管线。
+    ///
+    /// MOBI/AZW3 的样式与内嵌字体原本藏在 PDB 记录里，格式层解析后把它们登记成
+    /// 虚拟的 `res/style0001.css`、`res/font/f0001.ttf`，这里给出清单，
+    /// `bg.rs` 的 `collect_css` / `collect_fonts` 就能按与 EPUB 相同的方式读取。
+    pub manifest: Vec<(String, String, String)>,
+    /// 渲染档案：KF8 / Mobi7 决定 Kindle 私有 `@media` 分支的取舍
+    pub media: crate::css::MediaProfile,
     /// 大包惰性读取（漫画包）
     pub lazy: Option<Lazy>,
     /// 惰性资源的缓存占用（超过上限整表回收）
@@ -222,11 +230,19 @@ impl Book {
         }
     }
 
-    /// manifest 只对 EPUB 有意义（书内 CSS / 字体收集用）。
+    /// 资源清单：EPUB 来自 OPF manifest；扁平格式（MOBI/AZW3）由格式层解析时登记。
     pub fn manifest(&self) -> &[(String, String, String)] {
         match self {
             Book::Epub(e) => &e.manifest,
-            Book::Flat(_) => &[],
+            Book::Flat(b) => &b.manifest,
+        }
+    }
+
+    /// 样式渲染档案：决定 `@media amzn-kf8` / `@media amzn-mobi` 谁生效。
+    pub fn media_profile(&self) -> crate::css::MediaProfile {
+        match self {
+            Book::Epub(_) => crate::css::MediaProfile::Screen,
+            Book::Flat(b) => b.media,
         }
     }
 

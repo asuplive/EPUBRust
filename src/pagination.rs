@@ -761,6 +761,11 @@ impl<'a> Layout<'a> {
     }
 
     fn place_block(&mut self, block: &Block) {
+        // Kindle 私有分页点（`<mbp:pagebreak/>`）：本块必须从新页顶部开始。
+        // 页面已有内容才换页，避免章首连续两个分页点白白产生空白页。
+        if block.page_break_before && self.y > self.page_top() + 0.5 {
+            self.new_page();
+        }
         let scale = self.style.style_scale();
         let base_px = (block.font_px.max(1.0) * scale).clamp(4.0, 400.0);
         let line_h = (base_px * block.line_ratio.max(0.8)).max(base_px * 1.02);

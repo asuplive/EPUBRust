@@ -2106,6 +2106,200 @@ pub fn run(path: &Path) -> i32 {
         },
     );
 
+    // ---------- 7.8 Kindle 内核：私有 @media 分流 / Mobi7 呈现属性 / 资源登记 ----------
+    {
+        let kcfg = css::StyleConfig::default();
+        let kopts = html::ParseOpts::from_config(&kcfg, 1.0);
+        let kcss = "@media amzn-kf8 { p { color: #ff0000 } }\n\
+                    @media amzn-mobi { p { color: #00ff00 } }\n\
+                    p { margin-top: 0.5em }";
+        let khtml = "<html><body><p>正文段落</p></body></html>";
+        let run_one = |profile: css::MediaProfile| -> html::Chapter {
+            let sh = Arc::new(css::parse_sheet_for(kcss, profile));
+            let eng = css::Engine::build(&kcfg, &[sh], None);
+            html::parse_chapter(khtml, "", "t", &eng, &kopts)
+        };
+        let ch_kf8 = run_one(css::MediaProfile::KindleKf8);
+        let ch_mobi = run_one(css::MediaProfile::KindleMobi);
+        let col = |ch: &html::Chapter| -> Option<[u8; 4]> {
+            ch.blocks
+                .iter()
+                .flat_map(|b| b.runs.iter())
+                .find_map(|r| r.style.color.map(|c| c.to_array()))
+        };
+        let (c_kf8, c_mobi) = (col(&ch_kf8), col(&ch_mobi));
+        r.check(
+            "Kindle 私有 @media 严格隔离（amzn-kf8 / amzn-mobi）",
+            c_kf8 == Some([255, 0, 0, 255]) && c_mobi == Some([0, 255, 0, 255]),
+            format!("kf8={c_kf8:?} mobi={c_mobi:?}"),
+        );
+
+        // Mobi7 老引擎的呈现属性必须落到排版树：字号档位 / 颜色 / 对齐 / 段前空白 / 首行缩进
+        let mhtml = "<html><body>\
+             <p height=\"1em\" width=\"2em\" align=\"center\">\
+             <font size=\"5\" color=\"#3366ff\"><b>私有语义</b></font></p>\
+             <p height=\"0pt\" width=\"0pt\">紧跟的正文段落</p></body></html>";
+        let meng = css::Engine::build(&kcfg, &[], None);
+        let mch = html::parse_chapter(mhtml, "", "t", &meng, &kopts);
+        let head = mch.blocks.first().cloned();
+        let body = mch.blocks.get(1).cloned();
+        let head_font = head
+            .as_ref()
+            .and_then(|b| b.runs.iter().find(|r| !r.text.trim().is_empty()))
+            .map(|r| (r.style.font_px, r.style.bold, r.style.color.map(|c| c.to_array())));
+        let ok_attr = match (&head, &body, head_font) {
+            (Some(h), Some(bd), Some((px, bold, color))) => {
+                h.align == html::Align::Center
+                    && (h.indent_em - 2.0).abs() < 0.05
+                    && (h.margin_top_em - 1.0).abs() < 0.05
+                    && bold
+                    && color == Some([0x33, 0x66, 0xff, 255])
+                    && px > kopts.base_px + 2.0
+                    && bd.margin_top_em < 0.05
+                    && bd.indent_em < 0.05
+            }
+            _ => false,
+        };
+        r.check(
+            "Mobi7 呈现属性进入排版树（size/color/b/align/height/width）",
+            ok_attr,
+            format!(
+                "head={:?} body_indent={:?}",
+                head.as_ref().map(|b| (b.align, b.indent_em, b.margin_top_em)),
+                body.as_ref().map(|b| (b.indent_em, b.margin_top_em))
+            ),
+        );
+
+        // 格式层登记的虚拟资源必须能被 EPUB 那套收集器读到：CSS → manifest，@font-face → 字体，<img> → 图片块
+        let mut bld = crate::formats::Builder::new("MOBI", "合成样本".to_string());
+        bld.media(css::MediaProfile::KindleKf8);
+        bld.chapter(
+            "第一章",
+            0,
+            "<html><body><p class=\"k\">正文</p>\
+             <div><img src=\"res/img/00001.jpg\"></div></body></html>",
+        );
+        bld.document(
+            "res/style0001.css",
+            "text/css",
+            b"@font-face { font-family:\"songti\"; src: url(\"fonts/a.ttf\") }\n\
+              p.k { color: #123456; font-weight: bold }"
+                .to_vec(),
+        );
+        // 真实字体文件：系统里有就验证「字体可用」，没有就只验证路径解析不崩
+        let ttf = std::fs::read("C:\\Windows\\Fonts\\consola.ttf").unwrap_or_default();
+        let has_ttf = !ttf.is_empty();
+        if has_ttf {
+            bld.document("res/fonts/a.ttf", "application/x-font-ttf", ttf);
+        }
+        bld.asset("res/img/00001.jpg", vec![0xff, 0xd8, 0xff, 0xd9]);
+        let flat = match bld.finish(Path::new("synthetic.mobi")) {
+            Ok(f) => f,
+            Err(e) => {
+                r.check("Kindle 内核合成样本构建", false, e);
+                return finish(r);
+            }
+        };
+        let mut bk = crate::book::Book::Flat(flat);
+        let sheets_raw = crate::bg::collect_css(&mut bk);
+        let (faces, bad) = crate::bg::collect_fonts(&mut bk, &sheets_raw);
+        let img_ok = {
+            let sh = Arc::new(css::parse_sheet_for(&sheets_raw[0].1, css::MediaProfile::KindleKf8));
+            let eng = css::Engine::build(&kcfg, &[sh], None);
+            let bytes = bk.read_file("ch0").unwrap_or_default();
+            let text = util::decode_text(&bytes);
+            let ch = html::parse_chapter(&text, "", "第一章", &eng, &kopts);
+            let img = ch.blocks.iter().find_map(|b| b.image.clone());
+            let styled = ch
+                .blocks
+                .iter()
+                .flat_map(|b| b.runs.iter())
+                .find(|r| !r.text.trim().is_empty())
+                .map(|r| (r.style.bold, r.style.color.map(|c| c.to_array())));
+            (img.map(|i| i.src).unwrap_or_default(), styled)
+        };
+        r.check(
+            "扁平书 CSS 登记进 manifest 并可被收集",
+            sheets_raw.len() == 1 && bk.manifest().len() == 1 + usize::from(has_ttf),
+            format!(
+                "css={} manifest={}",
+                sheets_raw.len(),
+                bk.manifest().len()
+            ),
+        );
+        r.check(
+            "扁平书 @font-face 内嵌字体可加载",
+            if has_ttf {
+                faces.len() == 1 && bad == 0
+            } else {
+                faces.is_empty() && bad == 1
+            },
+            format!(
+                "faces={} bad={} system_ttf={}",
+                faces.len(),
+                bad,
+                if has_ttf { "有" } else { "无" }
+            ),
+        );
+        // `<mbp:pagebreak/>` 必须是真的分页点：标记落在块上，且排版后页数明显变多
+        let phtml = "<html><body><p>第一段</p><p>第二段</p>\
+                     <mbp:pagebreak/><p>分页之后</p><p>继续</p></body></html>";
+        let pch = html::parse_chapter(phtml, "", "t", &meng, &kopts);
+        let brk_at = pch.blocks.iter().position(|b| b.page_break_before);
+        let brk_text = brk_at
+            .and_then(|i| pch.blocks.get(i))
+            .map(|b| b.plain_text())
+            .unwrap_or_default();
+        let ctx = egui::Context::default();
+        let doc_plain = build(&ctx, &html::parse_chapter(
+            "<html><body><p>第一段</p><p>第二段</p><p>分页之后</p><p>继续</p></body></html>",
+            "", "t", &meng, &kopts,
+        ), 1);
+        let pages_plain = doc_plain.pages.len();
+        let pages_brk = build(&ctx, &pch, 1).pages.len();
+        r.check(
+            "mbp:pagebreak 产生真实分页（Mobi7 私有语义）",
+            brk_at.is_some() && brk_text.contains("分页之后") && pages_brk > pages_plain,
+            format!("break_block={brk_at:?} text={brk_text:?} pages {pages_plain} → {pages_brk}"),
+        );
+        // CSS `page-break-before: always`（Kindle KF8 的卷首/篇首）同样必须真分页
+        let sh_brk = Arc::new(css::parse_sheet_for(
+            "p.brk { page-break-before: always }",
+            css::MediaProfile::KindleKf8,
+        ));
+        let beng = css::Engine::build(&kcfg, &[sh_brk], None);
+        // 长段落才能确保「至少一页」的内容量，短句在 760x640 里凑不出分页
+        let filler: String = "测".repeat(400);
+        let chtml = format!(
+            "<html><body><p>{filler}</p><p class=\"brk\">乙</p><p>{filler}</p></body></html>"
+        );
+        let cch = html::parse_chapter(&chtml, "", "t", &beng, &kopts);
+        let cbrk = cch.blocks.iter().position(|b| b.page_break_before);
+        let cbrk_text = cbrk
+            .and_then(|i| cch.blocks.get(i))
+            .map(|b| b.plain_text())
+            .unwrap_or_default();
+        let cpages = build(&ctx, &cch, 1).pages.len();
+        let npages = build(&ctx, &html::parse_chapter(
+            &format!("<html><body><p>{filler}</p><p>乙</p><p>{filler}</p></body></html>"),
+            "", "t", &beng, &kopts,
+        ), 1).pages.len();
+        r.check(
+            "CSS page-break-before 产生真实分页（KF8 卷首/篇首）",
+            cbrk.is_some() && cbrk_text.contains('乙') && cpages > npages,
+            format!("brk={cbrk:?} text={cbrk_text:?} pages {npages} → {cpages}"),
+        );
+        r.check(
+            "扁平书正文样式与图片进入排版树",
+            img_ok.0 == "res/img/00001.jpg"
+                && img_ok
+                    .1
+                    .map(|(b, c)| b && c == Some([0x12, 0x34, 0x56, 255]))
+                    .unwrap_or(false),
+            format!("img={:?} styled={:?}", img_ok.0, img_ok.1),
+        );
+    }
+
     // ---------- 5. 多格式阅读与 .lnk 快捷方式（0.3.0 新增） ----------
     multi_format(&mut r, &ctx);
 
@@ -3212,6 +3406,291 @@ fn finish(r: Report) -> i32 {
     print!("{}", r.out);
     println!("报告已写入: {}", out_path.display());
     if r.fails == 0 { 0 } else { 1 }
+}
+
+/// `--raw` 用：导出 MOBI / AZW3 解压后的原始标记文本，供核对解压质量。
+pub fn dump_raw(path: &std::path::Path, out: &std::path::Path) -> i32 {
+    match crate::formats::palm::raw_markup(path) {
+        Ok(text) => {
+            if std::fs::write(out, &text).is_err() {
+                println!("FAIL 写入失败：{}", out.display());
+                return 1;
+            }
+            println!("OK 原始标记 {} 字节", text.len());
+            0
+        }
+        Err(e) => {
+            println!("FAIL {}", e);
+            1
+        }
+    }
+}
+
+/// `--html` 用：导出 MOBI / AZW3 / TXT 每章保留的原始 HTML 与资源清单。
+///
+/// 用途：确认 Kindle 内核是否真正保留了标签结构、图片引用、内嵌 CSS 与字体资源，
+/// 而不是又退回纯文本。
+pub fn dump_html(path: &std::path::Path, out: &std::path::Path) -> i32 {
+    let book = match crate::book::Book::open(path) {
+        Ok(b) => b,
+        Err(e) => {
+            println!("FAIL {}", e);
+            return 1;
+        }
+    };
+    let crate::book::Book::Flat(mut f) = book else {
+        println!("EPUB 不走 --html");
+        return 2;
+    };
+    let media = match f.media {
+        crate::css::MediaProfile::Screen => "screen",
+        crate::css::MediaProfile::KindleKf8 => "kf8",
+        crate::css::MediaProfile::KindleMobi => "mobi",
+    };
+    let mut buf = String::new();
+    buf.push_str(&format!(
+        "# format={} media={} spine={} files={} manifest={}\n",
+        f.format,
+        media,
+        f.spine.len(),
+        f.files.len(),
+        f.manifest.len()
+    ));
+    let mut keys: Vec<String> = f.files.keys().cloned().collect();
+    keys.sort();
+    for k in &keys {
+        let n = f.files.get(k).map(|v| v.len()).unwrap_or(0);
+        buf.push_str(&format!("# res {} ({} B)\n", k, n));
+    }
+    for m in &f.manifest {
+        buf.push_str(&format!("# man {} | {} | {}\n", m.0, m.1, m.2));
+    }
+    // 样式表内容直接摆出来，方便核对 Kindle 私有 @media 与 @font-face 是否保留。
+    for k in &keys {
+        if !k.to_ascii_lowercase().ends_with(".css") {
+            continue;
+        }
+        let css = f
+            .read(k)
+            .map(|b| String::from_utf8_lossy(&b).to_string())
+            .unwrap_or_default();
+        // 样式表整份导出：Kindle 书的 @font-face 往往在文件尾部，截断会漏检。
+        buf.push_str(&format!("\n##### css {} #####\n{}\n##### end css #####\n", k, css));
+    }
+    for key in f.spine.clone() {
+        let html = f
+            .read(&key)
+            .map(|b| String::from_utf8_lossy(&b).to_string())
+            .unwrap_or_default();
+        buf.push_str(&format!("\n===== {} =====\n", key));
+        buf.push_str(&html);
+        buf.push('\n');
+    }
+    if std::fs::write(out, buf.as_bytes()).is_err() {
+        println!("FAIL 写入失败");
+        return 1;
+    }
+    println!("OK 已导出 {} 字节", buf.len());
+    0
+}
+
+/// MOBI / AZW3 排版树导出（`--flatlayout <file> <out.txt>`）。
+///
+/// 与 `--html`（只导出原始章节 HTML）不同，这里跑完整链路：
+/// 「容器解析 → 章节 HTML → `html::parse_chapter` 排版树 → 分页」，
+/// 用结构化统计核对 Kindle 书的样式、图片、内嵌字体是否**真的进入排版层**，
+/// 而不只是停留在标签层面。
+pub fn flat_layout(path: &Path, out: &Path) -> i32 {
+    let mut book = match crate::book::Book::open(path) {
+        Ok(b) => b,
+        Err(e) => {
+            println!("打开失败: {e}");
+            return 2;
+        }
+    };
+    let media = book.media_profile();
+    let css_sources = crate::bg::collect_css(&mut book);
+    let (faces, bad_faces) = crate::bg::collect_fonts(&mut book, &css_sources);
+    let sheets: Vec<Arc<css::Sheet>> = css_sources
+        .iter()
+        .map(|(_, t)| Arc::new(css::parse_sheet_for(t, media)))
+        .collect();
+    let cfg = css::StyleConfig::default();
+    let eng = css::Engine::build(&cfg, &sheets, None);
+    let (s, _warn) = Settings::load();
+    let popts = html::ParseOpts::from_config(&cfg, s.line_spacing);
+    let st = TextStyle {
+        font_size: s.font_size,
+        line_spacing: s.line_spacing,
+        margin: s.margin,
+        column_gap: s.column_gap,
+        columns: 1,
+    };
+    let colors = theme::by_index(s.theme).colors();
+    // 固定几何，便于不同版本之间横向对比排版树规模
+    let (col_w, col_h) = (760.0f32, 640.0f32);
+    let ctx = egui::Context::default();
+    let mut rep = Report::new();
+    rep.line(format!(
+        "# format={} media={:?} spine={} manifest={} css={} fonts={} bad_fonts={}",
+        book.format_name(),
+        media,
+        book.spine_len(),
+        book.manifest().len(),
+        css_sources.len(),
+        faces.len(),
+        bad_faces
+    ));
+    rep.line(format!(
+        "parse: base_px={:.2} line_scale={:.4} col={:.0}x{:.0}",
+        popts.base_px, popts.line_scale, col_w, col_h
+    ));
+    let spine = book.spine().to_vec();
+    for idx in 0..spine.len() {
+        let href = spine[idx].clone();
+        let Some(bytes) = book.read_file(&href) else {
+            rep.line(format!("章 {idx} 读取失败: {href}"));
+            continue;
+        };
+        let text = util::decode_text(&bytes);
+        let base = util::parent_dir(&href);
+        let title = book.chapter_title(idx);
+        let t0 = Instant::now();
+        let ch = html::parse_chapter(&text, &base, &title, &eng, &popts);
+        let t_parse = t0.elapsed().as_millis();
+        // 排版层要真实图片尺寸才能判断「图片占了多少版面」；先预取，
+        // 避免在排版回调里再借用 book。
+        let mut sizes: std::collections::HashMap<String, (f32, f32)> =
+            std::collections::HashMap::new();
+        let mut paths: Vec<String> = Vec::new();
+        for b in &ch.blocks {
+            if let Some(img) = &b.image {
+                paths.push(img.src.clone());
+            }
+            if let Some(li) = &b.lead_img {
+                paths.push(li.src.clone());
+            }
+        }
+        for p in &paths {
+            if sizes.contains_key(p) {
+                continue;
+            }
+            let Some(raw) = book.read_file(p) else {
+                continue;
+            };
+            if let Ok(im) = image::load_from_memory(&raw) {
+                sizes.insert(p.clone(), (im.width() as f32, im.height() as f32));
+            }
+        }
+        let t1 = Instant::now();
+        let lookup = |src: &str| sizes.get(src).copied();
+        let doc = pagination::build_doc(&ctx, &ch, &st, col_w, col_h, &colors, &lookup);
+        let t_page = t1.elapsed().as_millis();
+        let img_blocks = ch
+            .blocks
+            .iter()
+            .filter(|b| {
+                matches!(
+                    b.kind,
+                    html::BlockKind::Image | html::BlockKind::Cover
+                )
+            })
+            .count();
+        let img_segs = doc
+            .segs
+            .iter()
+            .filter(|g| matches!(g.kind, pagination::SegKind::Image { .. }))
+            .count();
+        let lead_segs = doc.segs.iter().filter(|g| g.lead.is_some()).count();
+        let chars: usize = ch
+            .blocks
+            .iter()
+            .flat_map(|b| b.runs.iter())
+            .map(|r| r.text.chars().count())
+            .sum();
+        let bold = ch
+            .blocks
+            .iter()
+            .flat_map(|b| b.runs.iter())
+            .filter(|r| r.style.bold)
+            .count();
+        let colored = ch
+            .blocks
+            .iter()
+            .flat_map(|b| b.runs.iter())
+            .filter(|r| r.style.color.is_some())
+            .count();
+        let sized = ch
+            .blocks
+            .iter()
+            .flat_map(|b| b.runs.iter())
+            .filter(|r| (r.style.font_px - popts.base_px).abs() > 0.5)
+            .count();
+        rep.line(format!(
+            "章 {idx} [{title}] blocks={} runs_chars={} bold_runs={} color_runs={} sized_runs={} \
+             indent_blocks={} lead_blocks={} brk_blocks={} \
+             imgs={} imgs_ok={} img_segs={} leads={} segs={} pages={} charts={} parse={}ms page={}ms",
+            ch.blocks.len(),
+            chars,
+            bold,
+            colored,
+            sized,
+            ch.blocks.iter().filter(|b| b.indent_em > 0.01).count(),
+            ch.blocks.iter().filter(|b| b.margin_top_em > 0.01).count(),
+            ch.blocks.iter().filter(|b| b.page_break_before).count(),
+            img_blocks,
+            sizes.len(),
+            img_segs,
+            lead_segs,
+            doc.segs.len(),
+            doc.pages.len(),
+            img_blocks,
+            t_parse,
+            t_page
+        ));
+    }
+    if let Err(e) = std::fs::write(out, &rep.out) {
+        println!("写出失败: {e}");
+        return 2;
+    }
+    println!("{}", rep.out);
+    0
+}
+
+/// `--text` 用：把每章纯文本导出到文件，供核对 MOBI / AZW3 / TXT 的解析与排版质量。
+pub fn dump_text(path: &std::path::Path, out: &std::path::Path) -> i32 {
+    let book = match crate::book::Book::open(path) {
+        Ok(b) => b,
+        Err(e) => {
+            println!("FAIL {}", e);
+            return 1;
+        }
+    };
+    let mut buf = String::new();
+    match book {
+        crate::book::Book::Flat(mut f) => {
+            let keys: Vec<String> = f.spine.iter().cloned().collect();
+            for key in keys {
+                let html = f
+                    .read(&key)
+                    .map(|b| String::from_utf8_lossy(&b).to_string())
+                    .unwrap_or_default();
+                buf.push_str(&format!("===== {} =====\n", key));
+                buf.push_str(&strip_tags(&html));
+                buf.push('\n');
+            }
+        }
+        crate::book::Book::Epub(_) => {
+            println!("EPUB 不走 --text");
+            return 2;
+        }
+    }
+    if std::fs::write(out, buf.as_bytes()).is_err() {
+        println!("FAIL 写入失败");
+        return 1;
+    }
+    println!("OK 已导出 {} 字节", buf.len());
+    0
 }
 
 /// `--open` 用：不启动界面，直接把一个文件按完整流程打开，打印解析结果。

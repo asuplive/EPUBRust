@@ -490,11 +490,12 @@ checksum = "d0ae6efb3ef44405ea764cb736c6886414b9b9dc4cc0ffb6fb0fb68dbc42da64"
 
 [[package]]
 name = "epubrust"
-version = "0.3.4"
+version = "0.3.6"
 dependencies = [
  "eframe",
  "egui",
  "encoding_rs",
+ "flate2",
  "image",
  "rfd",
  "serde",
