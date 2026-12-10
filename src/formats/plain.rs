@@ -16,19 +16,281 @@ use crate::book::FlatBook;
 use crate::formats::{self, esc, text_to_html, Builder};
 use crate::util;
 
-/// TXT：按编码探测解码后切章。
+/// 超过此体积的 TXT 走惰性流式路径：打开时只扫索引，翻页才解析正文。
+/// 8 MiB 以下的书仍走原来的精确章节识别（正文全在内存，目录更细）。
+const LAZY_TXT_THRESHOLD: u64 = 8 * 1024 * 1024;
+/// 惰性路径下单个分片的字节数。约 48 KiB：足够让一次解析只产生几千个块，
+/// 首屏分片排版（400 块/片）能在毫秒级出图，同时目录不会膨胀到几十万条。
+const LAZY_CHUNK_BYTES: usize = 48 * 1024;
+/// 单行超过此字符数就强制按宽度切段。防止 base64 / 压缩内容 / 无换行长文
+/// 被当成一个巨型段落，导致排版一次排几十万字符而 12 秒超时假死。
+const MAX_LINE_CHARS: usize = 2000;
+
+/// TXT：按体积分流——小书精确切章，超大书惰性流式索引。
 pub fn open_txt(path: &Path) -> Result<FlatBook, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("读取文件失败：{e}"))?;
-    if bytes.is_empty() {
+    let meta = std::fs::metadata(path).map_err(|e| format!("读取文件信息失败：{e}"))?;
+    if meta.len() == 0 {
         return Err("文件为空（0 字节）".to_string());
     }
+    if meta.len() >= LAZY_TXT_THRESHOLD {
+        return open_txt_lazy(path, meta.len());
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("读取文件失败：{e}"))?;
     if looks_binary(&bytes) {
         return Err(
             "该文件是二进制内容，不是纯文本（可能扩展名被改错，或文件已损坏）".to_string(),
         );
     }
+    // 伪装成 .txt 的 Base64 文件：解码后是 PDF/图片/压缩包等二进制。
+    // 直接当文本排版会得到几十万字符的单行、排版超时假死；这里明确拦截并说明。
+    if let Some(kind) = detect_base64_binary(&bytes) {
+        return Err(format!(
+            "这是一个 Base64 编码的 {kind} 文件（内容以 {kv} 开头），扩展名被改成了 .txt。当前阅读器不支持 {kind}，请用对应软件打开原文件。"
+        , kv = kind_head(&bytes)));
+    }
     let text = util::decode_text(&bytes);
     from_text(path, &text, "TXT", "", None)
+}
+
+/// 检测「文本内容其实是 Base64 编码的二进制文件」。
+/// 只取开头若干字节做低成本判断：绝大多数是 base64 字母且解码头命中已知签名。
+fn detect_base64_binary(bytes: &[u8]) -> Option<&'static str> {
+    let head = &bytes[..bytes.len().min(4096)];
+    // base64 的字符集合（忽略空白）
+    let is_b64 = |b: u8| {
+        b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'='
+    };
+    let clean: Vec<u8> = head.iter().copied().filter(|b| !b.is_ascii_whitespace()).collect();
+    if clean.len() < 64 {
+        return None;
+    }
+    // 允许末尾填充 '='，其余必须全是 base64 字母
+    let core = clean.trim_ascii_end();
+    if !core.iter().all(|b| is_b64(*b) || *b == b'=') {
+        return None;
+    }
+    // 取前 512 个 base64 字符解码，命中已知二进制签名才算
+    let sample: Vec<u8> = core[..core.len().min(512)].iter().copied().collect();
+    let dec = formats::base64_decode(std::str::from_utf8(&sample).ok()?)?;
+    if dec.starts_with(b"%PDF-") {
+        Some("PDF")
+    } else if dec.starts_with(b"PK\x03\x04") {
+        Some("ZIP/EPUB 压缩包")
+    } else if dec.starts_with(b"\x89PNG") {
+        Some("PNG 图片")
+    } else if dec.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("JPEG 图片")
+    } else if dec.starts_with(b"GIF8") {
+        Some("GIF 图片")
+    } else {
+        None
+    }
+}
+
+/// 给出原文开头的几个可打印字符，便于用户核对。
+fn kind_head(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(&bytes[..bytes.len().min(12)]).into_owned()
+}
+
+/// 超大 TXT：一次线性扫描建立「章节标题 / 分片字节区间」索引。
+///
+/// 关键点：绝不 `read` 整文件、绝不 `split('\n').collect()`、绝不把每行做
+/// `chars().collect()`。1900 万行只要按字节扫一遍（约百毫秒），内存只跟
+/// 章节数有关。真正显示某章时才由 `FlatBook::read` 按区间 seek + 解码。
+fn open_txt_lazy(path: &Path, total: u64) -> Result<FlatBook, String> {
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path).map_err(|e| format!("打开文件失败：{e}"))?;
+    // 二进制粗检只看头部，不读全书
+    let mut probe = vec![0u8; 8192.min(total as usize)];
+    let mut pf = file.try_clone().map_err(|e| format!("打开文件失败：{e}"))?;
+    let pn = pf.read(&mut probe).map_err(|e| format!("读取文件失败：{e}"))?;
+    // Windows 上 try_clone 与原句柄共享文件游标：探测读了 8 KiB，主句柄也被带走。
+    // 必须显式回到文件头，否则开头 8 KiB（含第一章标题）会被整个跳过。
+    {
+        use std::io::Seek;
+        file.seek(std::io::SeekFrom::Start(0))
+            .map_err(|e| format!("定位文件失败：{e}"))?;
+    }
+    if looks_binary(&probe[..pn]) {
+        return Err(
+            "该文件是二进制内容，不是纯文本（可能扩展名被改错，或文件已损坏）".to_string(),
+        );
+    }
+
+    let display = path.display().to_string();
+    let stem = util::file_stem(&display);
+    let mut b = Builder::new("TXT", stem);
+
+    // 1 MiB 块读 + 字节级找换行：避免对 1900 万行逐行调用 read_until（那是打开慢的主因）。
+    let mut reader = file;
+    let mut buf = vec![0u8; 1 << 20];
+    let mut carry: Vec<u8> = Vec::with_capacity(256); // 跨块残留的半行
+    let mut base: u64 = 0u64; // buf 首字节在文件中的绝对偏移
+    // (标题, 正文起点, 是否真标题, 同标题已切片段数)
+    let mut cur: Option<(String, u64, bool, usize)> = None;
+    let mut cur_end: u64 = 0u64;
+    let mut cur_bytes: usize = 0usize;
+    let mut part: usize = 0usize;
+    let mut chapters: Vec<(String, u64, u64)> = Vec::new();
+
+    // 一行一条索引。写成宏而不是闭包，省去每行的借用检查与函数调用开销。
+    macro_rules! on_line {
+        ($raw:expr, $line_start:expr, $line_end:expr) => {{
+            let raw = $raw;
+            let line_start = $line_start;
+            let line_end = $line_end;
+            let mut took_heading = false;
+            // 只有「看起来像标题」的行才做 UTF-8 解码 + 完整判定。
+            // hybrid.txt 这类千万级 `aaaa123` 短行只比一次首字节就否掉。
+            if quick_heading(raw) {
+                let title_text = util::decode_text(raw).trim().to_string();
+                if is_heading_line(&title_text) {
+                    if let Some((t, s, _, _)) = cur.take() {
+                        if cur_end > s {
+                            chapters.push((t, s, cur_end));
+                        }
+                    }
+                    // 标题行本身不重复进正文，正文从下一行开始
+                    cur = Some((title_text, line_end, true, 0));
+                    cur_end = line_end;
+                    cur_bytes = 0;
+                    took_heading = true;
+                }
+            }
+            if !took_heading {
+                if cur.is_none() {
+                    part += 1;
+                    cur = Some((format!("第 {} 部分", part), line_start, false, 0));
+                    cur_end = line_start;
+                }
+                cur_end = line_end;
+                cur_bytes += (line_end - line_start) as usize;
+                if cur_bytes >= LAZY_CHUNK_BYTES {
+                    let (t, s, headed, pieces) = cur.take().unwrap();
+                    if cur_end > s {
+                        let name = if !headed || pieces == 0 {
+                            t.clone()
+                        } else {
+                            format!("{t}（续 {pieces}）")
+                        };
+                        chapters.push((name, s, cur_end));
+                    }
+                    let next = if headed {
+                        t
+                    } else {
+                        part += 1;
+                        format!("第 {} 部分", part)
+                    };
+                    cur = Some((next, line_end, headed, pieces + 1));
+                    cur_end = line_end;
+                    cur_bytes = 0;
+                }
+            }
+        }};
+    }
+
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("扫描文件失败：{e}"))?;
+        if n == 0 {
+            break;
+        }
+        let mut start = 0usize;
+        for i in 0..n {
+            if buf[i] != b'\n' {
+                continue;
+            }
+            let line_start = if carry.is_empty() {
+                base + start as u64
+            } else {
+                base - carry.len() as u64
+            };
+            let line_end = base + i as u64 + 1;
+            if carry.is_empty() {
+                let mut e = i;
+                while e > start && buf[e - 1] == b'\r' {
+                    e -= 1;
+                }
+                on_line!(&buf[start..e], line_start, line_end);
+            } else {
+                carry.extend_from_slice(&buf[start..i]);
+                while carry.last() == Some(&b'\r') {
+                    carry.pop();
+                }
+                on_line!(&carry[..], line_start, line_end);
+                carry.clear();
+            }
+            start = i + 1;
+        }
+        if start < n {
+            carry.extend_from_slice(&buf[start..n]);
+        }
+        base += n as u64;
+    }
+    // 文件末尾没有换行的最后一行
+    if !carry.is_empty() {
+        let line_start = base - carry.len() as u64;
+        let line_end = base;
+        while carry.last() == Some(&b'\r') {
+            carry.pop();
+        }
+        on_line!(&carry[..], line_start, line_end);
+    }
+    if let Some((t, s, _, _)) = cur.take() {
+        if cur_end > s {
+            chapters.push((t, s, cur_end));
+        }
+    }
+    if chapters.is_empty() {
+        return Err("文件中没有可显示的文本内容".to_string());
+    }
+
+    let ranges: Vec<(u64, u64)> = chapters.iter().map(|(_, s, e)| (*s, *e)).collect();
+    b.txt_source(crate::book::TxtSource {
+        path: path.to_path_buf(),
+        ranges,
+        total,
+    });
+    for (title, _, _) in &chapters {
+        b.chapter(title.clone(), 0, "");
+    }
+    b.finish(path)
+}
+
+/// 快速预判一行是否「可能是章节标题」，只对通过者做完整解码与 `is_heading_line`。
+///
+/// 对 hybrid.txt 这种 1900 万行 `aaaa+数字` 的字典文件，这里只比较首字节即可
+/// 全部否掉；否则逐行 `chars().collect()` 会直接把主线程拖死。
+fn quick_heading(line: &[u8]) -> bool {
+    let n = line.len();
+    if n < 3 || n > 120 {
+        return false;
+    }
+    let f = line[0];
+    // 「第」的 UTF-8 编码是 E7 AC AC
+    if f == 0xE7 && line.get(1) == Some(&0xAC) && line.get(2) == Some(&0xAC) {
+        return true;
+    }
+    // 英文 Chapter / Part / Prologue / Epilogue
+    if f.is_ascii_alphabetic() {
+        let l = f.to_ascii_lowercase();
+        if l == b'c' || l == b'p' || l == b'e' {
+            let m = n.min(48);
+            let s = String::from_utf8_lossy(&line[..m]).to_ascii_lowercase();
+            return s.starts_with("chapter ")
+                || s.starts_with("part ")
+                || s.starts_with("prologue")
+                || s.starts_with("epilogue");
+        }
+        return false;
+    }
+    // 短中文行：「序」「楔子」「番外」等固定标题
+    if f >= 0xE0 && n <= 15 {
+        return true;
+    }
+    false
 }
 
 /// RTF：先解析成纯文本，再走 TXT 的切章逻辑。
@@ -52,6 +314,34 @@ pub fn open_rtf(path: &Path) -> Result<FlatBook, String> {
 /// 把纯文本按章节标题切成扁平书。
 ///
 /// `prefix` 用于「无标题的长文本」分段命名（如“第 1 部分”）。
+/// 把超过 `max` 字符的单行按字符宽度切成多行（按 UTF-8 字符边界，不切坏汉字）。
+/// 短行原样保留。返回值拥有数据，调用方后续统一借用即可。
+fn wrap_long_lines(text: &str, max: usize) -> String {
+    let mut out = String::with_capacity(text.len() + text.len() / max + 16);
+    let mut need_newline = false;
+    for line in text.split('\n') {
+        if need_newline {
+            out.push('\n');
+        }
+        need_newline = true;
+        let len = line.chars().count();
+        if len <= max {
+            out.push_str(line);
+            continue;
+        }
+        let mut n = 0usize;
+        for ch in line.chars() {
+            if n == max {
+                out.push('\n');
+                n = 0;
+            }
+            out.push(ch);
+            n += 1;
+        }
+    }
+    out
+}
+
 pub fn from_text(
     path: &Path,
     text: &str,
@@ -62,6 +352,10 @@ pub fn from_text(
     let display = path.display().to_string();
     let stem = default_title.unwrap_or_else(|| util::file_stem(&display));
     let norm = text.replace("\r\n", "\n").replace('\r', "\n");
+    // 超长单行保护：base64 编码文件、压缩内容、无换行长文会整行塞进来，
+    // 排版引擎一次排几十万字符必然超时假死。按固定字符宽度拆成多段，
+    // 既保证单段能毫秒级排版，又不丢失任何字符。
+    let norm = wrap_long_lines(&norm, MAX_LINE_CHARS);
     let lines: Vec<&str> = norm.split('\n').collect();
     let heads: Vec<usize> = lines
         .iter()
@@ -99,16 +393,19 @@ pub fn from_text(
         }
     }
     if b.chapter_count() == 0 {
-        // 没有可识别的章节标题（或标题后面全没正文）：按约 6000 字切分，切成多段保证目录可用
+        // 没有可识别的章节标题（或标题后面全没正文）：按约 6000 字切分，切成多段保证目录可用。
+        // 空行是优先切点；但像 base64 / 单行长文这样完全没有空行的，也要按字数硬切，
+        // 否则一章几十万字符会在排版阶段超时假死。
+        const PART_CHARS: usize = 6000;
         let mut parts: Vec<String> = Vec::new();
         let mut cur = String::new();
         let mut chars = 0usize;
         for line in &lines {
             let n = line.chars().count();
-            if chars >= 6000 && line.trim().is_empty() {
+            let at_break = chars >= PART_CHARS;
+            if at_break && (line.trim().is_empty() || chars + n > PART_CHARS * 2) {
                 parts.push(std::mem::take(&mut cur));
                 chars = 0;
-                continue;
             }
             cur.push_str(line);
             cur.push('\n');
@@ -556,5 +853,88 @@ mod tests {
         let text = "第一章 甲\n正文甲\n第二章 乙\n第一章 甲\n正文甲续\n";
         let b = from_text(Path::new("t.txt"), text, "TXT", "", None).unwrap();
         assert_eq!(b.titles, vec!["第一章 甲"]);
+    }
+
+    #[test]
+    fn quick_filter_skips_dictionary_lines() {
+        // hybrid.txt 这类千万级字典短行必须在标题预判阶段就被否掉
+        assert!(!quick_heading(b"aaaa123"));
+        assert!(!quick_heading(b"aaahockey520"));
+        assert!(!quick_heading(b"a1"));
+        assert!(quick_heading("第一章 初见".as_bytes()));
+        assert!(quick_heading(b"Chapter 12"));
+        assert!(quick_heading("楔子".as_bytes()));
+    }
+
+    #[test]
+    fn lazy_txt_indexes_without_loading_body() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join("epubrust_lazy_txt");
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("big.txt");
+        let line = b"aaaa123\n";
+        let mut f = std::fs::File::create(&p).unwrap();
+        // 9 MiB 超过惰性阈值：全是无空行、无标题的短行
+        for _ in 0..(9 * 1024 * 1024 / line.len()) {
+            f.write_all(line).unwrap();
+        }
+        drop(f);
+
+        let mut b = open_txt(&p).unwrap();
+        assert!(b.txt_src.is_some(), "超大 TXT 必须走惰性路径");
+        assert!(b.spine.len() > 100, "应按字节切成多片");
+        let cached: usize = b.files.values().map(|v| v.len()).sum();
+        assert!(cached < 4096, "正文不得在打开阶段进入内存");
+
+        // 惰性读取中段章节：只解出这一片，内容正确
+        let mid = b.spine.len() / 2;
+        let href = b.spine[mid].clone();
+        let html = b.read(&href).unwrap();
+        assert!(String::from_utf8_lossy(&html).contains("aaaa123"));
+        assert!(String::from_utf8_lossy(&html).contains("<p>"));
+
+        std::fs::remove_file(&p).ok();
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn wrap_long_lines_splits_and_keeps_all_chars() {
+        // 无换行的超长中文行必须按宽度切开，且一个字符都不能丢
+        let one: String = "中文测试".repeat(1000);
+        let wrapped = wrap_long_lines(&one, 2000);
+        assert!(wrapped.contains('\n'), "超长行应被切开");
+        let total: usize = wrapped.chars().filter(|c| *c != '\n').count();
+        assert_eq!(total, one.chars().count(), "切分不能丢字符");
+
+        // 短行保持原样，不多加换行
+        assert_eq!(wrap_long_lines("甲乙\n丙丁", 2000), "甲乙\n丙丁");
+        // UTF-8 汉字不会被切坏（能正常解析回原字）
+        for line in wrapped.split('\n') {
+            assert!(line.chars().all(|c| "中文测试".contains(c)));
+        }
+    }
+
+    #[test]
+    fn no_heading_long_single_line_splits_into_parts() {
+        // 无标题、无空行的单行长文，必须切成多章，避免一章几十万字符排版超时
+        let text = "这是一段连续正文".repeat(3000);
+        let b = from_text(Path::new("t.txt"), &text, "TXT", "", None).unwrap();
+        assert!(
+            b.spine.len() > 1,
+            "无空行长文应被切成多部分，实际 {} 章",
+            b.spine.len()
+        );
+        // 每章正文都不能是巨型段落
+        let max_html = b.files.values().map(|v| v.len()).max().unwrap_or(0);
+        assert!(max_html < 40000, "单章 HTML 不应超过 40KB，实际 {max_html}");
+    }
+
+    #[test]
+    fn base64_pdf_is_detected() {
+        // 真实病历样本：Base64 编码的 PDF 伪装成 .txt
+        let raw = b"JVBERi0xLjQKJdPr6eEKMSAwIG9iago8PC9UaXRsZSA8RkVGRjUxNjU5NjYyOEJCMDVGNTU+Ci9DcmVhdG9yIENocm9taXVt";
+        assert_eq!(detect_base64_binary(raw), Some("PDF"));
+        // 普通中文文本不应被误判
+        assert_eq!(detect_base64_binary("第一章 这是一段正常中文正文".as_bytes()), None);
     }
 }

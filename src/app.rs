@@ -1244,7 +1244,8 @@ impl ReaderApp {
         } else {
             Vec::new()
         };
-        self.fonts = fonts::install_with_embedded(ctx, &faces);
+        self.fonts =
+            fonts::install_with_embedded(ctx, &faces, &self.settings.font_family);
     }
 
     /// 样式配置变化后调用：作废排版缓存、重装字体（如需要）、持久化
@@ -3733,6 +3734,7 @@ impl ReaderApp {
         let mut lanzou = self.settings.lanzou_url.clone();
         let mut cfg = self.settings.style.clone();
         let mut font_size = self.settings.font_size;
+        let mut font_family = self.settings.font_family.clone();
         let mut line_spacing = self.settings.line_spacing;
         let mut margin = self.settings.margin;
         let mut gap = self.settings.column_gap;
@@ -3804,6 +3806,22 @@ impl ReaderApp {
                             &mut auto_hide,
                             "菜单栏自动隐藏（默认开启，鼠标移到左上角或 Ctrl+H 唤出）",
                         );
+                        ui.horizontal(|ui| {
+                            ui.label("正文字体");
+                            egui::ComboBox::from_id_salt("epubrust_font_family")
+                                .selected_text(fonts::font_label(&font_family))
+                                .width(210.0)
+                                .show_ui(ui, |ui| {
+                                    for c in fonts::FONT_CHOICES {
+                                        ui.selectable_value(
+                                            &mut font_family,
+                                            c.key.to_string(),
+                                            c.label,
+                                        );
+                                    }
+                                });
+                        });
+                        ui.label(muted("字体对所有书生效；切换后立即重排。缺字会自动回退。"));
                         ui.add(
                             egui::Slider::new(&mut font_size, 10.0..=60.0)
                                 .text("字号")
@@ -3956,7 +3974,8 @@ impl ReaderApp {
         cfg.sanitize();
         let old_style = self.settings.style.clone();
         let style_changed = cfg != old_style;
-        let fonts_changed = cfg.embedded_fonts != old_style.embedded_fonts;
+        let family_changed = font_family != self.settings.font_family;
+        let fonts_changed = cfg.embedded_fonts != old_style.embedded_fonts || family_changed;
         let layout_changed = page_mode != self.settings.page_mode
             || (font_size - self.settings.font_size).abs() > 0.001
             || (line_spacing - self.settings.line_spacing).abs() > 0.001
@@ -3990,18 +4009,23 @@ impl ReaderApp {
             self.update.lanzou = self.settings.lanzou_url.clone();
             self.persist(true);
         }
-        if layout_changed || style_changed {
-            self.reflow_keep_position();
-        }
+        // 字体必须先落盘再安装，否则 install_fonts 读到的还是旧字体。
         self.settings.page_mode = page_mode;
         self.settings.font_size = font_size;
+        self.settings.font_family = font_family;
         self.settings.line_spacing = line_spacing;
         self.settings.margin = margin;
         self.settings.column_gap = gap;
+        if fonts_changed {
+            self.install_fonts(ctx);
+        }
+        if layout_changed || style_changed || fonts_changed {
+            self.reflow_keep_position();
+        }
         if style_changed {
             self.settings.style = cfg;
-            self.after_style_change(ctx, fonts_changed);
-        } else if layout_changed {
+            self.after_style_change(ctx, false);
+        } else if layout_changed || fonts_changed {
             self.persist(false);
         }
 

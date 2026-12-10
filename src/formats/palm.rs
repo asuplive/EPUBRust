@@ -1607,6 +1607,92 @@ fn first_line_text(frag: &str) -> String {
     String::new()
 }
 
+/// 扫描 `<img ...>` / `<img ...></img>` 的字节区间（图片页切分用）。
+fn img_spans(html: &str) -> Vec<(usize, usize)> {
+    let lower = html.to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    while let Some(p) = lower[at..].find("<img") {
+        let p = at + p;
+        let Some(gt) = lower[p..].find('>') else { break };
+        let mut end = p + gt + 1;
+        if lower[end..].starts_with("</img") {
+            if let Some(q) = lower[end..].find('>') {
+                end += q + 1;
+            }
+        }
+        out.push((p, end));
+        at = end;
+    }
+    out
+}
+
+/// 图片主导的章节按「一页一图」拆成多章。
+///
+/// 扫描版 / 漫画类 Kindle 书（Mobi7 的 `<p><img recindex=...></p>`、
+/// KF8 的 `<div aid=...><img src=...></div>`）正文就是几百张整页图。
+/// 过去整本塞进 1 章：目录点进去只有一章，GUI 还要一次解码整章图片，
+/// 表现为「只能显示目录」「排版极慢」。这里按 `<img>` 拆成单图章节，
+/// 图片连同外层 `<p>` / `<div>` 原样保留，CSS 与尺寸属性不会丢。
+fn split_image_pages(parts: Vec<(String, usize, String)>) -> Vec<(String, usize, String)> {
+    let mut out = Vec::new();
+    for (title, level, frag) in parts {
+        let spans = img_spans(&frag);
+        if spans.len() < 2 {
+            out.push((title, level, frag));
+            continue;
+        }
+        // 图片主导：至少 8 张图，且平均每张图配文不足 120 字符。
+        // 扫描版 / 漫画页的 style 属性、aid 空白都会抬高 strip_markup 的计数，
+        // 阈值过紧（原来 24）会把它们误判成图文混排，整本挤回 1 章。
+        // 普通图文混排正文（每图几百字）不受影响。
+        let text_len = strip_markup(&frag).chars().count();
+        if spans.len() < 8 || text_len > spans.len() * 120 {
+            out.push((title, level, frag));
+            continue;
+        }
+        let lower = frag.to_ascii_lowercase();
+        let mut pages: Vec<String> = Vec::new();
+        let mut carry = String::new();
+        let mut at = 0usize;
+        for &(s, e) in &spans {
+            // 图片外层块起点：<p ...> 或 <div ...>（只回溯 256 字节，避免吞掉正文）
+            let before = &lower[..s];
+            let cand = [before.rfind("<div"), before.rfind("<p "), before.rfind("<p>")]
+                .into_iter()
+                .flatten()
+                .max();
+            let a = cand.filter(|&x| s.saturating_sub(x) <= 256).unwrap_or(s);
+            if a > at {
+                carry.push_str(&frag[at..a]);
+            }
+            let close = if lower[a..].starts_with("<div") { "</div>" } else { "</p>" };
+            let b = lower[e..]
+                .find(close)
+                .map(|x| e + x + close.len())
+                .unwrap_or(e);
+            carry.push_str(&frag[a..b]);
+            pages.push(std::mem::take(&mut carry));
+            at = b;
+        }
+        if at < frag.len() {
+            carry.push_str(&frag[at..]);
+        }
+        if !carry.trim().is_empty() {
+            if let Some(last) = pages.last_mut() {
+                last.push_str(&carry);
+            } else {
+                pages.push(carry);
+            }
+        }
+        for (i, page) in pages.into_iter().enumerate() {
+            let name = format!("第 {} 页", i + 1);
+            out.push((name, level, page));
+        }
+    }
+    out
+}
+
 /// 切章：优先按 Kindle 原生的 `mbp:pagebreak` 分页标记，其次按 `<hN>` 标题。
 ///
 /// 保留原始标记而不是拍平成纯文本，段落缩进、加粗、图文位置、表格全部由
@@ -1631,7 +1717,7 @@ fn segments(html: &str) -> Vec<(String, usize, String)> {
         } else {
             t
         };
-        return vec![(t, 0, html.to_string())];
+        return split_image_pages(vec![(t, 0, html.to_string())]);
     }
 
     let min_level = marks.iter().map(|m| m.1).min().unwrap_or(1);
@@ -1643,7 +1729,8 @@ fn segments(html: &str) -> Vec<(String, usize, String)> {
     for (i, start) in cuts.iter().enumerate() {
         let end = cuts.get(i + 1).copied().unwrap_or(html.len());
         let frag = &html[*start..end];
-        if strip_markup(frag).trim().is_empty() {
+        // 纯图片页的 strip_markup 结果为空，但它是扫描版书的正文，不能丢。
+        if strip_markup(frag).trim().is_empty() && !frag.to_ascii_lowercase().contains("<img") {
             continue;
         }
         let inner = heading_marks(frag);
@@ -1660,7 +1747,7 @@ fn segments(html: &str) -> Vec<(String, usize, String)> {
         };
         out.push((title, level, frag.to_string()));
     }
-    out
+    split_image_pages(out)
 }
 
 /// 扫描 `<hN>...</hN>`，返回 (起始下标, 层级, 标题文本)。
@@ -1914,4 +2001,58 @@ fn palmdoc_compress(src: &[u8]) -> Vec<u8> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod page_tests {
+    use super::*;
+
+    /// 扫描版 MOBI：目录之后的 12 张 `<p><img recindex></p>` 必须拆成 12 页。
+    #[test]
+    fn scanned_mobi_splits_into_pages() {
+        let mut html = String::from("<p>Table of Contents 目录索命杰克</p><mbp:pagebreak/>");
+        for i in 1..=12 {
+            html.push_str(&format!(
+                "<p height=\"1em\" width=\"0pt\"><img align=\"baseline\" height=\"2938\" recindex=\"{:05}\" width=\"1964\"></img></p>",
+                i
+            ));
+        }
+        let segs = segments(&html);
+        let pages: Vec<_> = segs.iter().filter(|(t, _, _)| t.starts_with("第 ")).collect();
+        assert_eq!(pages.len(), 12, "扫描页应一页一章");
+        assert!(pages.iter().all(|(_, _, f)| f.contains("recindex")));
+        assert!(
+            segs.iter().any(|(_, _, f)| f.contains("Table of Contents")),
+            "目录段要保留"
+        );
+    }
+
+    /// KF8 漫画：`<div aid><img style src></div>` 同样按页拆，保留 style。
+    #[test]
+    fn kf8_comic_splits_into_pages() {
+        let mut html = String::new();
+        for i in 1..=10 {
+            html.push_str(&format!(
+                "<div aid=\"a{i}\"><img style=\"width:800px;height:1107px;margin-top:86px;\" src=\"res/img/{i:05}.jpg\"></div>"
+            ));
+        }
+        let segs = segments(&html);
+        assert_eq!(segs.len(), 10);
+        assert!(segs[0].2.contains("margin-top:86px"));
+        assert!(segs[9].2.contains("res/img/00010.jpg"));
+    }
+
+    /// 图文混排正文（每图配大段文字）不能被误拆。
+    #[test]
+    fn text_with_a_few_images_stays_one_chapter() {
+        let mut html = String::new();
+        for i in 1..=3 {
+            html.push_str(&format!(
+                "<p><img src=\"res/img/{i:05}.jpg\"></p><p>{}</p>",
+                "正文内容".repeat(60)
+            ));
+        }
+        let segs = segments(&html);
+        assert_eq!(segs.len(), 1);
+    }
 }

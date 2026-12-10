@@ -1,0 +1,21 @@
+# Rust 构建产物
+/target/
+**/*.rs.bk
+
+# 发布产物（release 用 GitHub Assets 分发，不进源码仓库）
+*.exe
+*.zip
+pdfium.dll
+
+# 构建日志与临时输出
+build_rel.err
+build_rel.out
+out_layout.txt
+*.log
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db

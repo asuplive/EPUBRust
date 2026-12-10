@@ -11,6 +11,7 @@
 //!   与 `pagination::build_doc_range`。
 
 use std::collections::HashMap;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use crate::epub::{Epub, TocEntry};
@@ -80,6 +81,21 @@ impl Lazy {
     }
 }
 
+/// 超大 TXT 的惰性正文源。
+///
+/// 打开几千万行的巨型 TXT 时，绝不把整本转成 HTML block 树（那样会瞬间吃掉数 GB
+/// 内存、界面直接卡死）。这里只在打开阶段流式扫一遍文件，记下每个分片在原始
+/// 文件里的字节区间；真正要显示某一章时，才按区间 seek 读取并现场转成 HTML。
+#[derive(Clone)]
+pub struct TxtSource {
+    /// 原始 TXT 路径（按需 seek 读取）
+    pub path: PathBuf,
+    /// 与 spine 对齐的每章字节区间 `[start, end)`（按 UTF-8 行边界切，绝不切在字符中间）
+    pub ranges: Vec<(u64, u64)>,
+    /// 文件总字节数（进度条用）
+    pub total: u64,
+}
+
 /// 非 EPUB 格式统一转换后的「扁平书」。
 pub struct FlatBook {
     /// 格式显示名（TXT / MOBI / CBZ …）
@@ -105,6 +121,8 @@ pub struct FlatBook {
     pub media: crate::css::MediaProfile,
     /// 大包惰性读取（漫画包）
     pub lazy: Option<Lazy>,
+    /// 超大 TXT 的惰性正文源（有值时 `files` 里不放大段正文，按区间现读）
+    pub txt_src: Option<TxtSource>,
     /// 惰性资源的缓存占用（超过上限整表回收）
     pub(crate) cache_bytes: usize,
 }
@@ -116,6 +134,16 @@ impl FlatBook {
     pub fn read(&mut self, key: &str) -> Option<Vec<u8>> {
         if let Some(v) = self.files.get(key) {
             return Some(v.clone());
+        }
+        // 超大 TXT：按字节区间现读现转，只解析当前章，内存与耗时都与全书体积无关。
+        if let Some(src) = self.txt_src.as_ref() {
+            if let Some(rest) = key.strip_prefix("ch") {
+                if let Ok(idx) = rest.parse::<usize>() {
+                    if let Some(&(start, end)) = src.ranges.get(idx) {
+                        return read_txt_range(&src.path, start, end).map(|s| s.into_bytes());
+                    }
+                }
+            }
         }
         let bytes = self.lazy.as_ref()?.read(key)?;
         if bytes.len() <= LAZY_CACHE_CAP {
@@ -129,6 +157,21 @@ impl FlatBook {
         }
         Some(bytes)
     }
+}
+
+/// 从原始 TXT 读取一个章节字节区间，现场转成段落 HTML。
+///
+/// `start`/`end` 是在打开阶段按换行边界算好的，因此不会把 UTF-8 汉字切在中间。
+fn read_txt_range(path: &Path, start: u64, end: u64) -> Option<String> {
+    if end < start || end - start > 16 * 1024 * 1024 {
+        return None; // 单章上限 16 MiB，异常区间直接拒绝
+    }
+    let mut f = std::fs::File::open(path).ok()?;
+    f.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = vec![0u8; (end - start) as usize];
+    f.read_exact(&mut buf).ok()?;
+    let text = crate::util::decode_text(&buf);
+    Some(crate::formats::text_to_html(&text))
 }
 
 /// 阅读器持有的书。

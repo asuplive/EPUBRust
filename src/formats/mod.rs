@@ -45,6 +45,8 @@ pub struct Builder {
     media: crate::css::MediaProfile,
     cover: Option<Vec<u8>>,
     lazy: Option<Lazy>,
+    /// 超大 TXT 的惰性源：有值时正文不进 `files`，按字节区间现读
+    txt_src: Option<crate::book::TxtSource>,
 }
 
 impl Builder {
@@ -59,6 +61,7 @@ impl Builder {
             media: crate::css::MediaProfile::Screen,
             cover: None,
             lazy: None,
+            txt_src: None,
         }
     }
 
@@ -82,6 +85,11 @@ impl Builder {
 
     pub fn lazy(&mut self, lazy: Lazy) {
         self.lazy = Some(lazy);
+    }
+
+    /// 登记惰性 TXT 源：有值时章节 HTML 不落进内存，翻到才按字节区间解析。
+    pub fn txt_source(&mut self, src: crate::book::TxtSource) {
+        self.txt_src = Some(src);
     }
 
     /// 追加一章（`level` 用于生成多级目录）。
@@ -130,12 +138,16 @@ impl Builder {
             return Err("没有解析出任何正文内容（文件可能是空的、加密的或结构异常）".to_string());
         }
         let mut files = self.files;
+        let txt_src = self.txt_src;
         let mut spine: Vec<String> = Vec::with_capacity(self.chapters.len());
         let mut titles: Vec<String> = Vec::with_capacity(self.chapters.len());
         let mut items: Vec<(String, usize, usize)> = Vec::with_capacity(self.chapters.len());
         for (i, (title, level, html)) in self.chapters.into_iter().enumerate() {
             let key = format!("ch{i}");
-            files.insert(key.clone(), html.into_bytes());
+            // 惰性 TXT 的章节正文不缓存：否则打开时又把整本塞回内存，前功尽弃。
+            if txt_src.is_none() {
+                files.insert(key.clone(), html.into_bytes());
+            }
             spine.push(key);
             titles.push(title.clone());
             items.push((title, level, i));
@@ -154,6 +166,7 @@ impl Builder {
             manifest: self.manifest,
             media: self.media,
             lazy: self.lazy,
+            txt_src,
             cache_bytes: 0,
         })
     }

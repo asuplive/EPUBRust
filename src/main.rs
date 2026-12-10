@@ -102,6 +102,22 @@ fn main() {
         std::process::exit(code);
     }
 
+    if let Some(i) = args.iter().position(|a| a == "--txtpage") {
+        let target = args.get(i + 1).map(|s| s.trim_matches('"').to_string());
+        let chapter = args
+            .get(i + 2)
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        let code = match target {
+            Some(t) => selftest::txt_page_probe(std::path::Path::new(&t), chapter),
+            None => {
+                println!("用法: epubrust --txtpage <file> <chapter>");
+                2
+            }
+        };
+        std::process::exit(code);
+    }
+
     if let Some(i) = args.iter().position(|a| a == "--diag") {
         let target = args.get(i + 1).map(|s| s.trim_matches('"').to_string());
         let code = match target {

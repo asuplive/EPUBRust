@@ -3760,3 +3760,81 @@ fn strip_tags(html: &str) -> String {
     }
     out
 }
+
+/// `--txtpage <file> <chapter>`：测超大 TXT 的
+/// 「打开索引 → 按需读章 → 解析 → 排版首片」全链路耗时，验证翻页是否流畅。
+pub fn txt_page_probe(path: &Path, chapter: usize) -> i32 {
+    let t_all = Instant::now();
+    let t0 = Instant::now();
+    let mut book = match crate::book::Book::open(path) {
+        Ok(b) => b,
+        Err(e) => {
+            println!("FAIL {e}");
+            return 1;
+        }
+    };
+    println!(
+        "打开索引: {:.1} ms（{} 章）",
+        t0.elapsed().as_secs_f64() * 1000.0,
+        book.spine_len()
+    );
+    if chapter >= book.spine_len() {
+        println!("章节越界：{} >= {}", chapter, book.spine_len());
+        return 1;
+    }
+    let t1 = Instant::now();
+    let href = book.spine()[chapter].to_string();
+    let bytes = match book.read_file(&href) {
+        Some(b) => b,
+        None => {
+            println!("读取失败 {href}");
+            return 1;
+        }
+    };
+    println!(
+        "按需读章: {:.2} ms（生成 {} 字节 HTML）",
+        t1.elapsed().as_secs_f64() * 1000.0,
+        bytes.len()
+    );
+
+    let (s, _) = Settings::load();
+    let cfg = css::StyleConfig::default();
+    let eng = css::Engine::build(&cfg, &[], None);
+    let opts = html::ParseOpts::from_config(&cfg, s.line_spacing);
+    let t2 = Instant::now();
+    let text = util::decode_text(&bytes);
+    let ch = html::parse_chapter(&text, "", &book.chapter_title(chapter), &eng, &opts);
+    println!(
+        "解析排版树: {:.1} ms（{} 块）",
+        t2.elapsed().as_secs_f64() * 1000.0,
+        ch.blocks.len()
+    );
+
+    let t3 = Instant::now();
+    let st = TextStyle {
+        font_size: s.font_size,
+        line_spacing: s.line_spacing,
+        margin: s.margin,
+        column_gap: s.column_gap,
+        columns: 1,
+    };
+    let colors = theme::by_index(s.theme).colors();
+    let ctx = egui::Context::default();
+    let _doc = pagination::build_doc_range(
+        &ctx,
+        &ch,
+        &st,
+        760.0,
+        640.0,
+        &colors,
+        &|_| None,
+        0,
+        400,
+    );
+    println!(
+        "排版首片: {:.1} ms",
+        t3.elapsed().as_secs_f64() * 1000.0
+    );
+    println!("合计: {:.1} ms", t_all.elapsed().as_secs_f64() * 1000.0);
+    0
+}

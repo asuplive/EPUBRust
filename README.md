@@ -17,8 +17,10 @@ AIGC:
 
 用 Rust 编写的 Windows 桌面电子书阅读器，专注四种主力格式（EPUB / TXT / MOBI / AZW3，另支持拖入 `.lnk` 快捷方式），全部纯 Rust 解析、零外部组件、发布即单个 exe。自绘分页渲染、快捷键优先、单栏 / 双栏同屏、5 套成套主题，追求"打开即读、翻页即走"的轻量体验。
 
-- 版本：0.3.6（MOBI / AZW3 内核改造：分离 Mobi7 / KF8 两条正文流，图片 / 内嵌字体 / CSS 真正登记进 FlatBook，Kindle 私有 `@media amzn-kf8` / `amzn-mobi` 严格隔离，Mobi7 旧式呈现属性（`font` / `align` / `height` / `width`）与 `<mbp:pagebreak/>`、CSS `page-break-before` 接入排版树；新增 `--flatlayout` 排版树诊断入口；详见 [UPDATE_0.3.6.md](UPDATE_0.3.6.md)）
-- 上一版：0.3.5（补全 MOBI / AZW3 的 PalmDOC 记录尾部裁剪与 HUFF/CDIC 解压，正文零替换字符；AZW3 按书内 `<h1>`~`<h6>` 恢复真实目录；版本号在窗口标题 / 欢迎页 / 设置窗口 / 帮助窗口可见，蓝奏云分享页与提取码已内置）
+- 版本：0.3.9（大文本秒开兜底：超长单行按宽度切段、无换行长文按字数硬切，杜绝「打开快但排版卡死」；识别 Base64 伪装的 PDF/ZIP/图片 .txt，明确提示而非假死；详见 [UPDATE_0.3.9.md](UPDATE_0.3.9.md)）
+- 上一版：0.3.8（超大 TXT 惰性流式加载：234 MB / 1900 万行字典类 TXT 从「打开即卡死」变为约 0.6 秒打开、翻页十几毫秒；新增 TXT 智能目录与设置窗口正文字体选择；详见 [UPDATE_0.3.8.md](UPDATE_0.3.8.md)）
+- 上一版：0.3.7（修复扫描版 / 漫画类 MOBI / AZW3「只能显示目录」「整本挤一章排版很慢」：纯图片片段不再被当空章丢弃，图片主导章节按「一页一图」拆成多章；详见 [UPDATE_0.3.7.md](UPDATE_0.3.7.md)）
+- 更早：0.3.6（MOBI / AZW3 内核改造：分离 Mobi7 / KF8 两条正文流，图片 / 内嵌字体 / CSS 真正登记进 FlatBook，Kindle 私有 `@media amzn-kf8` / `amzn-mobi` 严格隔离，Mobi7 旧式呈现属性与 `<mbp:pagebreak/>`、CSS `page-break-before` 接入排版树；详见 [UPDATE_0.3.6.md](UPDATE_0.3.6.md)）
 - 协议：MIT（见 [LICENSE](LICENSE)）
 - 项目主页：<https://github.com/asuplive/EPUBRust>
 - 技术栈：Rust 2024 edition（MSRV 1.85）+ [eframe/egui 0.38](https://github.com/emilk/egui)（glow 后端）

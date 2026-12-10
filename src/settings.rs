@@ -15,6 +15,8 @@ use crate::css;
 pub struct Settings {
     pub theme: usize,
     pub font_size: f32,
+    /// 正文字体：fonts::FONT_CHOICES 的 key，空串 = 自动（原书衬线）
+    pub font_family: String,
     pub line_spacing: f32,
     pub columns: usize,
     /// 页边距（逻辑像素）
@@ -61,6 +63,7 @@ impl Default for Settings {
             // 行距与字号解耦：块行比 = 1.62 × (line_spacing / 1.45)，
             // 16.8 × 1.62 × (1.60 / 1.45) = 30.0px。
             font_size: 15.0,
+            font_family: String::new(),
             line_spacing: 1.60,
             columns: 1,
             // 页边距对齐基准版心：`margin` 是页面矩形到版心的**净留白参数**，不是截图里的

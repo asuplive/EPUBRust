@@ -21,6 +21,72 @@ pub const FAMILY_BOLD: &str = "epubrust-bold";
 /// 标题字体族名
 pub const FAMILY_HEI: &str = "epubrust-hei";
 
+/// 用户可选的正文字体：key 存进设置，label 显示，paths 为候选字体文件（按优先级）。
+/// 空 key = 自动（原书衬线），与出厂默认一致。
+pub struct FontChoice {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub paths: &'static [&'static str],
+}
+
+pub const FONT_CHOICES: &[FontChoice] = &[
+    FontChoice {
+        key: "",
+        label: "自动（原书衬线）",
+        paths: &[
+            "C:\\Windows\\Fonts\\NotoSerifSC-VF.ttf",
+            "C:\\Windows\\Fonts\\msyh.ttc",
+            "C:\\Windows\\Fonts\\msyh.ttf",
+            "C:\\Windows\\Fonts\\simhei.ttf",
+            "C:\\Windows\\Fonts\\simsun.ttc",
+        ],
+    },
+    FontChoice {
+        key: "noto-serif",
+        label: "Noto Serif SC（思源宋体）",
+        paths: &["C:\\Windows\\Fonts\\NotoSerifSC-VF.ttf"],
+    },
+    FontChoice {
+        key: "simsun",
+        label: "宋体",
+        paths: &["C:\\Windows\\Fonts\\simsun.ttc"],
+    },
+    FontChoice {
+        key: "simhei",
+        label: "黑体",
+        paths: &["C:\\Windows\\Fonts\\simhei.ttf"],
+    },
+    FontChoice {
+        key: "msyh",
+        label: "微软雅黑",
+        paths: &["C:\\Windows\\Fonts\\msyh.ttc", "C:\\Windows\\Fonts\\msyh.ttf"],
+    },
+    FontChoice {
+        key: "simkai",
+        label: "楷体",
+        paths: &["C:\\Windows\\Fonts\\simkai.ttf"],
+    },
+    FontChoice {
+        key: "noto-sans",
+        label: "Noto Sans SC（思源黑体）",
+        paths: &["C:\\Windows\\Fonts\\NotoSansSC-VF.ttf"],
+    },
+    FontChoice {
+        key: "consolas",
+        label: "Consolas（等宽）",
+        paths: &["C:\\Windows\\Fonts\\consola.ttf"],
+    },
+];
+
+/// 把设置里的字体 key 显示成人话。
+pub fn font_label(key: &str) -> &'static str {
+    FONT_CHOICES
+        .iter()
+        .find(|c| c.key == key)
+        .map(|c| c.label)
+        .unwrap_or("自动（原书衬线）")
+}
+
 const F_BODY: &str = "epubrust-body";
 const F_BOLD: &str = "epubrust-bold-face";
 const F_HEI: &str = "epubrust-hei-face";
@@ -83,31 +149,28 @@ fn first_available(candidates: &[&str], report: &mut FontReport) -> Option<(Stri
 
 /// 安装字体并返回加载报告。
 pub fn install(ctx: &Context) -> FontReport {
-    install_with_embedded(ctx, &[])
+    install_with_embedded(ctx, &[], "")
 }
 
 /// 安装系统字体，并把书籍自带字体插到正文族最前面。
 ///
 /// `faces` 为空等价于 [`install`]；损坏 / 不支持的字体文件会被跳过并写入
 /// [`FontReport::notes`]，正文自动退回系统中文字体。
-pub fn install_with_embedded(ctx: &Context, faces: &[EmbeddedFace]) -> FontReport {
+pub fn install_with_embedded(
+    ctx: &Context,
+    faces: &[EmbeddedFace],
+    family_key: &str,
+) -> FontReport {
     let mut report = FontReport::default();
     let mut defs = FontDefinitions::default();
 
-    let body_candidates = [
-        // 原书 `body { font-family: "Noto Serif CJK SC", "Source Han Serif SC",
-        // "Songti SC", serif }` 指定衬线宋体。基准 EPUB Lite Reader 是 WebView2
-        // 应用，会直接命中系统里的 `NotoSerifSC-VF.ttf`（Noto Serif SC 可变字体），
-        // 所以它的字形天然比微软雅黑窄一档：实测基准字形宽 11~12px、字间空白中位
-        // 2px；而用雅黑时字形宽 13px、字间空白中位只有 1px，一半以上的字缝 <=1px，
-        // 看起来就是「字挤在一起、贴得很近」。因此按原书 font-family 顺序，
-        // 衬线 Noto Serif SC 优先，雅黑/宋体只作缺字兜底。
-        "C:\\Windows\\Fonts\\NotoSerifSC-VF.ttf",
-        "C:\\Windows\\Fonts\\msyh.ttc",
-        "C:\\Windows\\Fonts\\msyh.ttf",
-        "C:\\Windows\\Fonts\\simhei.ttf",
-        "C:\\Windows\\Fonts\\simsun.ttc",
-    ];
+    // 用户没指定时沿用出厂的「原书衬线」候选顺序（Noto Serif SC 优先，
+    // 雅黑/宋体只作缺字兜底）；指定后严格用用户选的字体，缺字仍由 egui 回退。
+    let body_candidates: &[&str] = FONT_CHOICES
+        .iter()
+        .find(|c| c.key == family_key)
+        .map(|c| c.paths)
+        .unwrap_or(FONT_CHOICES[0].paths);
     let bold_candidates = [
         "C:\\Windows\\Fonts\\msyhbd.ttc",
         "C:\\Windows\\Fonts\\simhei.ttf",
@@ -307,5 +370,18 @@ mod tests {
     fn reads_system_font() {
         let found = read_font("C:\\Windows\\Fonts\\simhei.ttf");
         assert!(found.is_some(), "本机应存在 simhei.ttf");
+    }
+
+    #[test]
+    fn font_choices_are_resolvable() {
+        assert_eq!(font_label(""), "自动（原书衬线）");
+        assert_eq!(font_label("simsun"), "宋体");
+        let hei = FONT_CHOICES.iter().find(|c| c.key == "simhei").unwrap();
+        assert!(
+            std::path::Path::new(hei.paths[0]).exists(),
+            "设置里的黑体必须能落到真实字体文件"
+        );
+        // 未知 key（旧配置）要安全回退到自动，不能崩溃
+        assert_eq!(font_label("not-a-font"), "自动（原书衬线）");
     }
 }
