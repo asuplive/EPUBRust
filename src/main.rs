@@ -229,28 +229,36 @@ fn main() {
         return;
     }
 
-    if args.iter().any(|a| a == "--assoc-set") {
-        match assoc::set_default_handler() {
-            Ok(msg) => println!("{msg}"),
-            Err(e) => {
-                eprintln!("设置失败：{e}");
-                std::process::exit(1);
+    // --assoc-set / --assoc-clear [ext...]：不指定扩展名时默认处理全部四种
+    for (flag, f) in [("--assoc-set", 0), ("--assoc-clear", 1)] {
+        if let Some(pos) = args.iter().position(|a| a == flag) {
+            let exts: Vec<String> = args[pos + 1..]
+                .iter()
+                .take_while(|a| !a.starts_with("--"))
+                .cloned()
+                .collect();
+            let list: Vec<String> = if exts.is_empty() {
+                assoc::EXTS.iter().map(|s| s.to_string()).collect()
+            } else {
+                exts
+            };
+            for e in &list {
+                let r = if f == 0 {
+                    assoc::set_default_handler(e)
+                } else {
+                    assoc::clear_default_handler(e)
+                };
+                match r {
+                    Ok(msg) => println!("[{e}] {msg}"),
+                    Err(err) => {
+                        eprintln!("[{e}] 失败：{err}");
+                        std::process::exit(1);
+                    }
+                }
             }
+            println!("---\n{}", assoc::status_line());
+            return;
         }
-        println!("---\n{}", assoc::status_line());
-        return;
-    }
-
-    if args.iter().any(|a| a == "--assoc-clear") {
-        match assoc::clear_default_handler() {
-            Ok(msg) => println!("{msg}"),
-            Err(e) => {
-                eprintln!("移除失败：{e}");
-                std::process::exit(1);
-            }
-        }
-        println!("---\n{}", assoc::status_line());
-        return;
     }
 
     if args.iter().any(|a| a == "--formats") {
@@ -272,9 +280,9 @@ fn main() {
              epubrust --selftest <file>  无界面自检\n  \
              epubrust --open <file>      打开单个文件并打印解析结果\n  \
              epubrust --fixed <file>     整页图文书的版式识别诊断\n  \
-             epubrust --assoc-status     查看 .epub 文件关联状态\n  \
-             epubrust --assoc-set        把 Epub Reader 设为 .epub 默认打开程序\n  \
-             epubrust --assoc-clear      移除 .epub 关联（还原接管前的设置）\n  \
+             epubrust --assoc-status     查看 epub/azw3/mobi/txt 文件关联状态\n  \
+             epubrust --assoc-set [ext]  设为默认打开程序（ext=epub/azw3/mobi/txt，缺省全部）\n  \
+             epubrust --assoc-clear [ext] 移除关联（ext 缺省全部，还原接管前的设置）\n  \
              epubrust --help             显示本帮助\n\
              \n\
              支持格式: {}\n\

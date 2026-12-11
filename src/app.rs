@@ -191,8 +191,9 @@ pub struct ReaderApp {
     update: crate::update::UpdateState,
     /// 单击放大浮层遮蔽的正文点击（避免放大与选区冲突）
     zoom_click_seen: bool,
-    /// 打开设置窗口时查询一次「是否已是 .epub 默认打开程序」（reg 子进程很贵，不能每帧查）
-    assoc_is_default: bool,
+    /// 打开设置窗口时查询一次各格式的关联状态（reg 子进程很贵，不能每帧查）
+    /// 顺序与 assoc::EXTS 一致：epub / azw3 / mobi / txt
+    assoc_status: [bool; 4],
 }
 
 /// 选择端点：文本片段下标 + 片段内字符下标
@@ -784,7 +785,7 @@ impl ReaderApp {
             zoom_img: None,
             update: crate::update::UpdateState::default(),
             zoom_click_seen: false,
-            assoc_is_default: false,
+            assoc_status: [false; 4],
         };
         bench_log("app constructed (settings + fonts ready)");
         app
@@ -1529,7 +1530,7 @@ impl ReaderApp {
                 self.show_settings = !self.show_settings;
                 self.update.lanzou = self.settings.lanzou_url.clone();
                 if self.show_settings {
-                    self.assoc_is_default = crate::assoc::is_default_handler();
+                    self.assoc_status = crate::assoc::EXTS.map(crate::assoc::is_default_handler);
                 }
             }
             Action::SetStyleMode(i) => self.set_style_mode(ctx, i),
@@ -3740,12 +3741,12 @@ impl ReaderApp {
         let mut gap = self.settings.column_gap;
         let phase = self.update.phase.clone();
         let busy = self.update.busy();
-        let assoc_default = self.assoc_is_default;
+        let assoc_status = self.assoc_status;
         let cur_ver = update::current_version().to_string();
         let mut do_check = false;
         let mut copy_code = false;
-        let mut do_assoc = false;
-        let mut do_unassoc = false;
+        let mut assoc_set: Option<String> = None;
+        let mut assoc_clear: Option<String> = None;
         let mut open_style = false;
         let mut reset_all = false;
         let mut url: Option<String> = None;
@@ -3926,27 +3927,26 @@ impl ReaderApp {
                         ui.separator();
 
                         // -------------------------------------------------- 文件关联
-                        ui.label(head("文件关联"));
-                        ui.label(format!(
-                            "当前状态：{}",
-                            if assoc_default {
-                                "已设为 .epub 的默认打开程序"
-                            } else {
-                                "尚未接管 .epub"
-                            }
-                        ));
-                        ui.horizontal(|ui| {
-                            if ui.button("设为 EPUB 默认打开程序").clicked() {
-                                do_assoc = true;
-                            }
-                            if ui.add_enabled(assoc_default, egui::Button::new("移除关联")).clicked()
-                            {
-                                do_unassoc = true;
-                            }
-                        });
+                        ui.label(head("文件关联（设为默认打开程序）"));
                         ui.label(muted(
-                            "只写当前用户注册表（HKCU），不需要管理员权限；若系统仍交给别的程序，请在 Windows「设置 → 默认应用」里确认。",
+                            "点击格式按钮：先写当前用户注册表（HKCU，免管理员），再弹出系统「打开方式」对话框——选择 Epub Reader 并确认，Windows 才会真正记住默认（Win10/11 只有这一步能生效）。",
                         ));
+                        for (i, ext) in crate::assoc::EXTS.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                let st = assoc_status[i];
+                                ui.label(if st {
+                                    format!(".{ext}：已设为默认")
+                                } else {
+                                    format!(".{ext}：未接管")
+                                });
+                                if ui.button("设为默认").clicked() {
+                                    assoc_set = Some((*ext).to_string());
+                                }
+                                if ui.add_enabled(st, egui::Button::new("移除")).clicked() {
+                                    assoc_clear = Some((*ext).to_string());
+                                }
+                            });
+                        }
                         ui.add_space(6.0);
                         ui.separator();
                         ui.horizontal(|ui| {
@@ -4036,22 +4036,38 @@ impl ReaderApp {
                 self.persist(false);
             }
         }
-        if do_assoc {
-            match crate::assoc::set_default_handler() {
+        if let Some(ext) = assoc_set {
+            match crate::assoc::set_default_handler(&ext) {
                 Ok(msg) => {
                     self.toast_ok(msg);
-                    self.assoc_is_default = crate::assoc::is_default_handler();
+                    // 弹系统「打开方式」对话框：Windows 正式登记 UserChoice（唯一可靠生效途径）
+                    let sample = self
+                        .book
+                        .as_ref()
+                        .map(|b| std::path::PathBuf::from(b.path.clone()))
+                        .filter(|p| {
+                            p.extension()
+                                .is_some_and(|e| e.eq_ignore_ascii_case(&ext))
+                                && p.exists()
+                        });
+                    match crate::assoc::open_system_dialog(&ext, sample.as_deref()) {
+                        Ok(()) => {
+                            self.toast_ok(format!("已将 Epub Reader 设为 .{ext} 的默认打开程序"));
+                        }
+                        Err(e) => self.toast_err(format!("注册表已写入，但 {e}")),
+                    }
+                    self.assoc_status = crate::assoc::EXTS.map(crate::assoc::is_default_handler);
                 }
-                Err(e) => self.toast_err(format!("设置默认打开程序失败：{e}")),
+                Err(e) => self.toast_err(format!("设置 .{ext} 默认打开程序失败：{e}")),
             }
         }
-        if do_unassoc {
-            match crate::assoc::clear_default_handler() {
+        if let Some(ext) = assoc_clear {
+            match crate::assoc::clear_default_handler(&ext) {
                 Ok(msg) => {
                     self.toast_ok(msg);
-                    self.assoc_is_default = crate::assoc::is_default_handler();
+                    self.assoc_status = crate::assoc::EXTS.map(crate::assoc::is_default_handler);
                 }
-                Err(e) => self.toast_err(format!("移除关联失败：{e}")),
+                Err(e) => self.toast_err(format!("移除 .{ext} 关联失败：{e}")),
             }
         }
         if let Some(u) = url

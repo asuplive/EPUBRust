@@ -1,14 +1,36 @@
-//! 把 Epub Reader 注册为 .epub 的默认打开程序（仅当前用户，HKCU）。
+//! 把 Epub Reader 注册为 .epub / .azw3 / .mobi / .txt 的默认打开程序（仅当前用户，HKCU）。
 //!
 //! 只写当前用户注册表，不碰 HKLM、不需要管理员权限，也不会弹出 UAC。
-//! 每一步都通过 `reg.exe` 显式指定目标键值，可逆：把 `.epub` 的默认值改回
-//! 别的程序，或删掉 `HKCU\Software\Classes\EPUBRust.epub` 即可。
+//! 每一步都通过 `reg.exe` 显式指定目标键值，可逆：把扩展名的默认值改回
+//! 别的程序，或删掉 `HKCU\Software\Classes\EPUBRust.<ext>` 即可。
+//!
+//! Windows 10/11 里 Explorer 实际先看 `FileExts\<ext>\UserChoice`（有哈希保护，
+//! 不能由程序直接写）。所以「设为默认」分两步：
+//! 1. 写 HKCU\Software\Classes 注册 ProgID + 扩展名映射，让系统对话框里
+//!    能看到带名字和图标的「Epub Reader」；
+//! 2. 调用系统 `SHOpenWithDialog`（打开方式对话框），由 Windows 自己登记
+//!    UserChoice —— 这一步才是真正生效的默认程序设置。
 
-/// 自定义 ProgID（与市面上其他阅读器不冲突）
-pub const PROGID: &str = "EPUBRust.epub";
-/// 文件类型显示名
-pub const TYPE_NAME: &str = "EPUB 电子书";
-/// 接管前 `.epub` 原有默认值的备份值名，撤销关联时还原，避免弄丢用户原有设置
+/// 支持关联的扩展名（与 book::SUPPORTED_EXTS 保持一致）
+pub const EXTS: [&str; 4] = ["epub", "azw3", "mobi", "txt"];
+
+/// 每种格式对应的类型显示名
+pub fn type_name(ext: &str) -> &'static str {
+    match ext {
+        "epub" => "EPUB 电子书",
+        "azw3" => "Kindle AZW3 电子书",
+        "mobi" => "Kindle MOBI 电子书",
+        "txt" => "文本文档",
+        _ => "电子书",
+    }
+}
+
+/// 各扩展名的自定义 ProgID（与市面上其他阅读器不冲突）
+pub fn progid(ext: &str) -> String {
+    format!("EPUBRust.{ext}")
+}
+
+/// 接管前扩展名原有默认值的备份值名，撤销关联时还原，避免弄丢用户原有设置
 const BACKUP_VALUE: &str = "OriginalAssoc";
 
 /// 当前 exe 的绝对路径
@@ -21,6 +43,19 @@ fn exe_path() -> String {
 /// open 命令的期望值：`"<exe>" "%1"`
 fn open_command() -> String {
     format!("\"{}\" \"%1\"", exe_path())
+}
+
+/// 校验并规整扩展名（去掉开头的点、转小写、确认在支持列表里）
+pub fn normalize_ext(ext: &str) -> Result<String, String> {
+    let e = ext.trim_start_matches('.').to_ascii_lowercase();
+    if EXTS.contains(&e.as_str()) {
+        Ok(e)
+    } else {
+        Err(format!(
+            "不支持的扩展名：{ext}（支持 {}）",
+            EXTS.iter().map(|e| format!(".{e}")).collect::<Vec<_>>().join(" / ")
+        ))
+    }
 }
 
 /// 启动 reg.exe 并隐藏窗口（GUI 程序下避免黑框闪烁）
@@ -80,19 +115,6 @@ fn query_default_value(key: &str) -> Option<String> {
     parse_reg_sz(&out)
 }
 
-/// 当前是否已经由本程序接管 .epub（ProgID 一致且命令行指向当前 exe）
-pub fn is_default_handler() -> bool {
-    let assoc = query_default_value(r"HKCU\Software\Classes\.epub");
-    if assoc.as_deref() != Some(PROGID) {
-        return false;
-    }
-    let cmd = query_default_value(&format!(
-        r"HKCU\Software\Classes\{PROGID}\shell\open\command"
-    ));
-    cmd.map(|c| normalize(&c) == normalize(&open_command()))
-        .unwrap_or(false)
-}
-
 /// 归一化路径大小写与多余空格，避免 `"C:\...\Epub Reader.exe"` 与 `"c:\...\epub reader.exe"` 误判
 fn normalize(s: &str) -> String {
     s.split_whitespace()
@@ -101,18 +123,38 @@ fn normalize(s: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// 注册为 .epub 默认打开程序，返回给用户看的中文结果
-pub fn set_default_handler() -> Result<String, String> {
+/// 当前是否已经由本程序接管 `<ext>`（ProgID 一致且命令行指向当前 exe）
+pub fn is_default_handler(ext: &str) -> bool {
+    let Ok(ext) = normalize_ext(ext) else {
+        return false;
+    };
+    let assoc = query_default_value(&format!(r"HKCU\Software\Classes\.{ext}"));
+    if assoc.as_deref() != Some(progid(&ext).as_str()) {
+        return false;
+    }
+    let cmd = query_default_value(&format!(
+        r"HKCU\Software\Classes\{}\shell\open\command",
+        progid(&ext)
+    ));
+    cmd.map(|c| normalize(&c) == normalize(&open_command()))
+        .unwrap_or(false)
+}
+
+/// 注册为 `<ext>` 默认打开程序（写注册表），返回给用户看的中文结果
+pub fn set_default_handler(ext: &str) -> Result<String, String> {
+    let ext = normalize_ext(ext)?;
+    let progid = progid(&ext);
     let exe = exe_path();
     if !std::path::Path::new(&exe).exists() {
         return Err(format!("找不到当前程序路径：{exe}"));
     }
-    // 0) 记录接管前的 .epub 默认值，撤销关联时据此还原
-    if let Some(prev) = query_default_value(r"HKCU\Software\Classes\.epub") {
-        if prev != PROGID && !prev.trim().is_empty() {
+    // 0) 记录接管前的扩展名默认值，撤销关联时据此还原
+    let ext_key = format!(r"HKCU\Software\Classes\.{ext}");
+    if let Some(prev) = query_default_value(&ext_key) {
+        if prev != progid && !prev.trim().is_empty() {
             run_reg(&[
                 "add",
-                &format!(r"HKCU\Software\Classes\{PROGID}"),
+                &format!(r"HKCU\Software\Classes\{progid}"),
                 "/v",
                 BACKUP_VALUE,
                 "/t",
@@ -127,18 +169,18 @@ pub fn set_default_handler() -> Result<String, String> {
     // 1) ProgID 显示名
     run_reg(&[
         "add",
-        &format!(r"HKCU\Software\Classes\{PROGID}"),
+        &format!(r"HKCU\Software\Classes\{progid}"),
         "/ve",
         "/t",
         "REG_SZ",
         "/d",
-        TYPE_NAME,
+        type_name(&ext),
         "/f",
     ])?;
     // 2) 打开命令：有引号地传文件路径，才能兼容带空格的目录
     run_reg(&[
         "add",
-        &format!(r"HKCU\Software\Classes\{PROGID}\shell\open\command"),
+        &format!(r"HKCU\Software\Classes\{progid}\shell\open\command"),
         "/ve",
         "/t",
         "REG_SZ",
@@ -149,7 +191,7 @@ pub fn set_default_handler() -> Result<String, String> {
     // 3) 默认图标 = exe 自身图标
     run_reg(&[
         "add",
-        &format!(r"HKCU\Software\Classes\{PROGID}\DefaultIcon"),
+        &format!(r"HKCU\Software\Classes\{progid}\DefaultIcon"),
         "/ve",
         "/t",
         "REG_SZ",
@@ -157,30 +199,21 @@ pub fn set_default_handler() -> Result<String, String> {
         &format!("{exe},0"),
         "/f",
     ])?;
-    // 4) 关联 .epub → 本 ProgID
-    run_reg(&[
-        "add",
-        r"HKCU\Software\Classes\.epub",
-        "/ve",
-        "/t",
-        "REG_SZ",
-        "/d",
-        PROGID,
-        "/f",
-    ])?;
+    // 4) 关联扩展名 → 本 ProgID
+    run_reg(&["add", &ext_key, "/ve", "/t", "REG_SZ", "/d", &progid, "/f"])?;
     // 5) 顺手登记「打开方式」候选，资源管理器右键菜单里能看到 Epub Reader
     run_reg(&[
         "add",
-        &format!(r"HKCU\Software\Classes\.epub\OpenWithProgids"),
+        &format!("{ext_key}\\OpenWithProgids"),
         "/v",
-        PROGID,
+        &progid,
         "/t",
         "REG_SZ",
         "/d",
         "",
         "/f",
     ])?;
-    // 6) 通知外壳刷新关联（部分系统需要显式通知才会立刻生效）
+    // 6) 登记 Applications 项，系统「打开方式」列表里能直接找到本程序
     run_reg(&[
         "add",
         r"HKCU\Software\Classes\Applications\EpubReader.exe\shell\open\command",
@@ -192,56 +225,105 @@ pub fn set_default_handler() -> Result<String, String> {
         "/f",
     ])
     .ok();
-    if is_default_handler() {
-        Ok("已设置为 .epub 默认打开程序（当前用户）。双击 EPUB 将直接用 Epub Reader 打开。".to_string())
-    } else {
-        Ok("已写入关联注册项。若双击仍由其他程序打开，请在 Windows「设置 → 应用 → 默认应用」里把 .epub 选为 Epub Reader。".to_string())
+    // 7) SupportedTypes 登记，让系统「打开方式」知道本程序支持这个扩展名
+    run_reg(&[
+        "add",
+        r"HKCU\Software\Classes\Applications\EpubReader.exe\SupportedTypes",
+        "/v",
+        &format!(".{ext}"),
+        "/t",
+        "REG_SZ",
+        "/d",
+        "",
+        "/f",
+    ])
+    .ok();
+    Ok(format!(
+        "已写入 .{ext} 关联注册项。接下来会弹出系统「打开方式」对话框——选择 Epub Reader 并确认即可设为默认。"
+    ))
+}
+
+/// 弹出系统「打开方式」对话框，由 Windows 正式登记默认程序（Win10/11 必要步骤）。
+///
+/// `sample` 是带该扩展名的文件路径（优先传当前打开的书）；不传则在临时目录
+/// 造一个空样例文件。对话框里选 Epub Reader 并确认后，Windows 自己写
+/// UserChoice，这是唯一可靠的「设为默认」途径。
+#[cfg(windows)]
+pub fn open_system_dialog(ext: &str, sample: Option<&std::path::Path>) -> Result<(), String> {
+    let ext = normalize_ext(ext)?;
+    let sample_path = match sample {
+        Some(p) => p.to_path_buf(),
+        None => {
+            let p = std::env::temp_dir().join(format!("EpubReader 示例.{ext}"));
+            let _ = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .open(&p);
+            p
+        }
+    };
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::{SHOpenWithDialog, OPENASINFO, OAIF_ALLOW_REGISTRATION};
+    // windows-sys 0.61 未导出 OAIF_REGISTER_DEFAULT(0x2)：确定后直接登记为默认
+    const OAIF_REGISTER_DEFAULT: i32 = 0x2;
+
+    let wfile: Vec<u16> = std::ffi::OsStr::new(&sample_path)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let info = OPENASINFO {
+        pcszFile: wfile.as_ptr(),
+        pcszClass: std::ptr::null(),
+        oaifInFlags: OAIF_ALLOW_REGISTRATION | OAIF_REGISTER_DEFAULT,
+    };
+    let ok = unsafe { SHOpenWithDialog(std::ptr::null_mut(), &info) };
+    if ok != 0 {
+        return Err("系统「打开方式」对话框未完成（可能被取消）。可稍后在 Windows「设置 → 默认应用」里手动确认。".to_string());
     }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn open_system_dialog(_ext: &str, _sample: Option<&std::path::Path>) -> Result<(), String> {
+    Err("仅支持 Windows".to_string())
 }
 
 /// 撤销本程序的关联（有备份就还原原有默认值，否则交给系统重新询问）
-pub fn clear_default_handler() -> Result<String, String> {
-    let backup = query_value(&format!(r"HKCU\Software\Classes\{PROGID}"), BACKUP_VALUE);
+pub fn clear_default_handler(ext: &str) -> Result<String, String> {
+    let ext = normalize_ext(ext)?;
+    let progid = progid(&ext);
+    let ext_key = format!(r"HKCU\Software\Classes\.{ext}");
+    let backup = query_value(&format!(r"HKCU\Software\Classes\{progid}"), BACKUP_VALUE);
     let restored = match backup {
         Some(prev) if !prev.trim().is_empty() => {
-            run_reg(&[
-                "add",
-                r"HKCU\Software\Classes\.epub",
-                "/ve",
-                "/t",
-                "REG_SZ",
-                "/d",
-                &prev,
-                "/f",
-            ])
-            .ok();
+            run_reg(&["add", &ext_key, "/ve", "/t", "REG_SZ", "/d", &prev, "/f"]).ok();
             true
         }
         _ => {
-            run_reg(&["delete", r"HKCU\Software\Classes\.epub", "/ve", "/f"]).ok();
+            run_reg(&["delete", &ext_key, "/ve", "/f"]).ok();
             false
         }
     };
-    let _ = run_reg(&["delete", &format!(r"HKCU\Software\Classes\{PROGID}"), "/f"]);
-    let _ = run_reg(&["delete", &format!(r"HKCU\Software\Classes\.epub\OpenWithProgids"), PROGID, "/f"]);
+    let _ = run_reg(&["delete", &format!(r"HKCU\Software\Classes\{progid}"), "/f"]);
+    let _ = run_reg(&["delete", &format!("{ext_key}\\OpenWithProgids"), &progid, "/f"]);
     Ok(if restored {
-        "已移除 Epub Reader 的 .epub 关联，并还原了接管前的默认打开方式。".to_string()
+        format!("已移除 Epub Reader 的 .{ext} 关联，并还原了接管前的默认打开方式。")
     } else {
-        "已移除 Epub Reader 的 .epub 关联，系统会重新询问打开方式。".to_string()
+        format!("已移除 Epub Reader 的 .{ext} 关联，系统会重新询问打开方式。")
     })
 }
 
-/// 供命令行/诊断使用：打印当前关联状态
+/// 供命令行/诊断使用：打印四种格式的当前关联状态
 pub fn status_line() -> String {
-    let assoc = query_default_value(r"HKCU\Software\Classes\.epub")
-        .unwrap_or_else(|| "（无默认值）".to_string());
-    let cmd = query_default_value(&format!(r"HKCU\Software\Classes\{PROGID}\shell\open\command"))
-        .unwrap_or_else(|| "（未注册）".to_string());
-    format!(
-        ".epub 默认值: {assoc}\nProgID {PROGID} 打开命令: {cmd}\n当前是否由 Epub Reader 接管: {}\n本程序路径: {}",
-        if is_default_handler() { "是" } else { "否" },
-        exe_path()
-    )
+    let mut lines = vec![format!("本程序路径: {}", exe_path())];
+    for ext in EXTS {
+        let assoc = query_default_value(&format!(r"HKCU\Software\Classes\.{ext}"))
+            .unwrap_or_else(|| "（无默认值）".to_string());
+        let mine = if is_default_handler(ext) { "是" } else { "否" };
+        lines.push(format!(".{ext} 当前关联: {assoc} | 由 Epub Reader 接管: {mine}"));
+    }
+    lines.join("\n")
 }
 
 #[cfg(test)]
@@ -271,5 +353,20 @@ mod tests {
     fn command_shape() {
         // 命令行必须把文件参数带引号，否则带空格的路径打不开
         assert!(open_command().ends_with("\"%1\""));
+    }
+
+    #[test]
+    fn ext_normalize_and_progids() {
+        assert_eq!(normalize_ext(".AZW3").as_deref(), Ok("azw3"));
+        assert_eq!(progid("azw3"), "EPUBRust.azw3");
+        assert_eq!(progid("txt"), "EPUBRust.txt");
+        assert_eq!(type_name("txt"), "文本文档");
+        assert!(normalize_ext("pdf").is_err());
+        // 四种格式都能规整，且 ProgID 各不相同
+        let ids: Vec<_> = EXTS.iter().map(|e| progid(e)).collect();
+        let mut sorted = ids.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(ids.len(), sorted.len(), "ProgID 不应重复");
     }
 }

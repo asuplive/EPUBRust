@@ -152,7 +152,11 @@ impl Pkg {
         let rec_count = be16(rec0, 8).unwrap_or(0);
         let encryption = be16(rec0, 12).unwrap_or(0);
         if encryption != 0 {
-            return Err("该书带 DRM 加密，无法读取（不支持解密）".to_string());
+            return Err(format!(
+                "这本书带 Kindle DRM 加密保护（PalmDOC 头 encryption={encryption}），本软件无法打开。\n\
+                 加密的书只能用购买账号授权的 Kindle 应用 / Kindle 设备打开——这是版权保护，本软件不做解密。\n\
+                 如果这本书实际上没有加密（比如出版方提供的不加密文件）却打不开，请到 GitHub 仓库 issue 反馈。"
+            ));
         }
 
         let mut pkg = Pkg {

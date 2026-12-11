@@ -1,6 +1,6 @@
 [package]
 name = "epubrust"
-version = "0.3.9"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Epub Reader - a fast, keyboard-driven multi-format ebook reader for Windows"
@@ -23,6 +23,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
+    # 文件关联：SHOpenWithDialog（系统「打开方式」对话框）
+    "Win32_UI_Shell",
     # CF_DIB / CF_UNICODETEXT 这两个剪贴板格式常量在 windows-sys 0.61 里
     # 归在 Win32::System::Ole 下（DataExchange 只导出函数）
     "Win32_System_Ole",
