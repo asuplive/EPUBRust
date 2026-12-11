@@ -43,6 +43,10 @@ pub struct Settings {
     pub last_update_check: u64,
     /// 蓝奏云下载页地址（用户自定义，默认空；空时设置窗口里提示先填写）
     pub lanzou_url: String,
+    /// 底部信息栏是否显示（默认关闭：出厂状态最下一行完全留给正文）
+    pub status_bar: bool,
+    /// 底部信息栏显示内容的位掩码：bit0 页码 / bit1 全书比例 / bit2 书名 / bit3 章节
+    pub status_items: u8,
 }
 
 impl Default for Settings {
@@ -83,6 +87,8 @@ impl Default for Settings {
             auto_update: true,
             last_update_check: 0,
             lanzou_url: DEFAULT_LANZOU_URL.to_string(),
+            status_bar: false,
+            status_items: 0,
         }
     }
 }
@@ -115,6 +121,15 @@ pub const LANZOU_CODE: &str = "9di0";
 pub const PAGE_MODE_PAGED: u8 = 0;
 /// 翻页方式：滚动翻页（连续纵向滚动）
 pub const PAGE_MODE_SCROLL: u8 = 1;
+
+/// 底部信息栏内容：显示页码（含双栏时的「第 x-y / n 页」）
+pub const STATUS_PAGE: u8 = 1;
+/// 底部信息栏内容：显示位于全书的比例（百分比，按 spine 章节 + 章内页数折算）
+pub const STATUS_PCT: u8 = 2;
+/// 底部信息栏内容：显示书名
+pub const STATUS_TITLE: u8 = 4;
+/// 底部信息栏内容：显示章节（序号 + 目录标题）
+pub const STATUS_CHAPTER: u8 = 8;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct RecentEntry {
@@ -248,6 +263,7 @@ impl Settings {
             self.column_gap = d.column_gap;
         }
         self.page_mode %= 2;
+        self.status_items &= 0b1111;
         self.style.sanitize();
         self
     }

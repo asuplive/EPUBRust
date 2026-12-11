@@ -837,12 +837,21 @@ impl ReaderApp {
         // 「最大近白页面矩形」定位版心并统计墨迹，工具栏、状态条、进度条、
         // 目录/弹层混进来会把左右留白与墨高统计污染成噪声值。
         let clean = Self::shot_mode();
+        // 底部信息栏只在开启且至少选了一项内容时才预留高度；默认关闭，
+        // 这 22px 全部归还给正文（底部进度线只有 2px，叠在页面矩形边缘，
+        // 与正文最底一行隔 6px 的页边距，互不遮挡）。
+        let bottom_reserve = if clean || !self.settings.status_bar || self.settings.status_items == 0
+        {
+            0.0
+        } else {
+            BOTTOM_BAR_H
+        };
         let content = if clean {
             full
         } else {
             Rect::from_min_max(
                 Pos2::new(full.left(), full.top() + TOP_BAR_H),
-                Pos2::new(full.right(), full.bottom() - BOTTOM_BAR_H),
+                Pos2::new(full.right(), full.bottom() - bottom_reserve),
             )
         };
         let margin = self.settings.margin;
@@ -3405,32 +3414,61 @@ impl ReaderApp {
         }
     }
 
+    /// 底部信息栏：按 `settings.status_items` 位掩码拼内容，平铺在最下一行。
+    ///
+    /// - 默认关闭（`status_bar=false`），什么都不画；开启后常驻显示，
+    ///   不再按空闲计时隐藏（是否显示完全由设置决定）。
+    /// - 内容放不下一行时 egui 的 label 会在可用宽度内自动折行，锚点在左下，
+    ///   折出的第二行向上生长，视觉上就是「从下面一行折到下面第 2 行」。
     fn draw_status(&self, ctx: &Context, theme: Theme, now: f64) {
+        let _ = now;
         let Some(book) = self.book.as_ref() else { return };
+        if !self.settings.status_bar
+            || self.settings.status_items == 0
+            || self.settings.immersive
+        {
+            return;
+        }
+        let items = self.settings.status_items;
         let pages = self.doc.as_ref().map(|c| c.doc.pages.len()).unwrap_or(1);
         let cols = self.doc.as_ref().map(|c| c.key.cols).unwrap_or(1);
         let page = book.page;
-        let page_text = if cols >= 2 && page + 1 < pages {
-            format!("第 {}-{} / {pages} 页", page + 1, page + cols)
-        } else {
-            format!("第 {} / {pages} 页", page + 1)
-        };
-        let pct = self.progress().unwrap_or(0.0) * 100.0;
-        let text = format!(
-            "{}  ·  第 {}/{} 章  ·  {}  ·  {:.1}%",
-            book.title,
-            book.chapter + 1,
-            book.spine_len,
-            page_text,
-            pct
-        );
-        let idle = now - self.last_activity;
-        let visible = !self.settings.immersive && idle < IDLE_HIDE_SECS;
-        if !visible {
+        let mut parts: Vec<String> = Vec::new();
+        if items & settings::STATUS_PAGE != 0 {
+            parts.push(if cols >= 2 && page + 1 < pages {
+                format!("第 {}-{} / {pages} 页", page + 1, page + cols)
+            } else {
+                format!("第 {} / {pages} 页", page + 1)
+            });
+        }
+        if items & settings::STATUS_PCT != 0 {
+            parts.push(format!(
+                "{:.1}%",
+                self.progress().unwrap_or(0.0) * 100.0
+            ));
+        }
+        if items & settings::STATUS_CHAPTER != 0 {
+            let no = format!("第 {}/{} 章", book.chapter + 1, book.spine_len);
+            let title = book
+                .flat_toc
+                .iter()
+                .find(|e| e.spine == Some(book.chapter))
+                .map(|e| e.title.trim().to_string())
+                .filter(|t| !t.is_empty());
+            parts.push(match title {
+                Some(t) => format!("{no} · {t}"),
+                None => no,
+            });
+        }
+        if items & settings::STATUS_TITLE != 0 {
+            parts.push(book.title.clone());
+        }
+        if parts.is_empty() {
             return;
         }
+        let text = parts.join("  ·  ");
         egui::Area::new(egui::Id::unique("epubrust_status"))
-            .anchor(Align2::LEFT_BOTTOM, Vec2::new(12.0, -6.0))
+            .anchor(Align2::LEFT_BOTTOM, Vec2::new(12.0, -3.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 ui.label(egui::RichText::new(text).color(theme.muted).size(12.0));
@@ -3731,6 +3769,8 @@ impl ReaderApp {
         let mut open = true;
         let mut page_mode = self.settings.page_mode;
         let mut auto_hide = self.settings.auto_hide_bar;
+        let mut status_bar = self.settings.status_bar;
+        let mut status_items = self.settings.status_items;
         let mut auto_update = self.settings.auto_update;
         let mut lanzou = self.settings.lanzou_url.clone();
         let mut cfg = self.settings.style.clone();
@@ -3807,6 +3847,31 @@ impl ReaderApp {
                             &mut auto_hide,
                             "菜单栏自动隐藏（默认开启，鼠标移到左上角或 Ctrl+H 唤出）",
                         );
+                        // ------------------------------------------------ 底部信息栏
+                        ui.checkbox(
+                            &mut status_bar,
+                            "显示底部信息栏（默认关闭：页码 / 全书比例 / 书名 / 章节）",
+                        );
+                        if status_bar {
+                            let mut b_page = status_items & settings::STATUS_PAGE != 0;
+                            let mut b_pct = status_items & settings::STATUS_PCT != 0;
+                            let mut b_title = status_items & settings::STATUS_TITLE != 0;
+                            let mut b_chap = status_items & settings::STATUS_CHAPTER != 0;
+                            ui.horizontal(|ui| {
+                                ui.label("显示内容");
+                                ui.checkbox(&mut b_page, "页码");
+                                ui.checkbox(&mut b_pct, "全书比例");
+                                ui.checkbox(&mut b_title, "书名");
+                                ui.checkbox(&mut b_chap, "章节");
+                            });
+                            status_items = (b_page as u8)
+                                | ((b_pct as u8) << 1)
+                                | ((b_title as u8) << 2)
+                                | ((b_chap as u8) << 3);
+                            ui.label(muted(
+                                "信息平铺在最下一行，放不下时自动折到第二行；全不勾选则只留空行高。",
+                            ));
+                        }
                         ui.horizontal(|ui| {
                             ui.label("正文字体");
                             egui::ComboBox::from_id_salt("epubrust_font_family")
@@ -4004,6 +4069,15 @@ impl ReaderApp {
 
         self.settings.auto_hide_bar = auto_hide;
         self.settings.auto_update = auto_update;
+        // 底部信息栏：开关或内容变化只影响最下一行是否预留高度，
+        // 预留变化会让 ensure_doc 拿到新的版式键自动重排，无需手动 reflow。
+        let status_changed = status_bar != self.settings.status_bar
+            || status_items != self.settings.status_items;
+        self.settings.status_bar = status_bar;
+        self.settings.status_items = status_items;
+        if status_changed {
+            self.persist(false);
+        }
         if lanzou.trim() != self.settings.lanzou_url {
             self.settings.lanzou_url = lanzou.trim().to_string();
             self.update.lanzou = self.settings.lanzou_url.clone();
