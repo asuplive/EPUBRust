@@ -68,9 +68,9 @@ fn run_reg(args: &[&str]) -> Result<String, String> {
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| format!("无法调用 reg.exe：{e}"))?;
-    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stdout = decode_reg_bytes(&out.stdout);
     if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let err = decode_reg_bytes(&out.stderr).trim().to_string();
         return Err(if err.is_empty() {
             "注册表写入被系统拒绝".to_string()
         } else {
@@ -78,6 +78,18 @@ fn run_reg(args: &[&str]) -> Result<String, String> {
         });
     }
     Ok(stdout)
+}
+
+/// 解码 reg.exe 的输出。
+///
+/// 中文 Windows 上 reg.exe 按系统 ANSI 代码页（GBK）输出，路径里的中文用户名
+/// 直接按 UTF-8 解码会变成替换字符 —— 命令行比对就永远不相等，状态会误报
+/// 「未接管」。先试 UTF-8，失败再按 GBK 解码。
+fn decode_reg_bytes(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_string(),
+        Err(_) => encoding_rs::GBK.decode(bytes).0.into_owned(),
+    }
 }
 
 #[cfg(not(windows))]
@@ -123,21 +135,57 @@ fn normalize(s: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// 当前是否已经由本程序接管 `<ext>`（ProgID 一致且命令行指向当前 exe）
+/// 当前是否已经由本程序接管 `<ext>`。
+///
+/// 双击文件时 Explorer 优先看 `FileExts\<ext>\UserChoice`，有该键时它才是
+/// **真正生效**的默认程序（Classes 下的默认值只是「打开方式」候选与旧版回退）。
+/// 所以这里先看 UserChoice：它指向本 ProgID 才算接管成功。
 pub fn is_default_handler(ext: &str) -> bool {
     let Ok(ext) = normalize_ext(ext) else {
         return false;
     };
-    let assoc = query_default_value(&format!(r"HKCU\Software\Classes\.{ext}"));
-    if assoc.as_deref() != Some(progid(&ext).as_str()) {
+    let mine = progid(&ext);
+    let uc = crate::userchoice::current_progid(&ext);
+    let effective = match uc {
+        Some(p) => p,
+        None => match query_default_value(&format!(r"HKCU\Software\Classes\.{ext}")) {
+            Some(p) => p,
+            None => return false,
+        },
+    };
+    if effective != mine {
         return false;
     }
+    // 命令行必须指向当前 exe（程序被移动/换版本时状态要如实变成「未接管」）
     let cmd = query_default_value(&format!(
-        r"HKCU\Software\Classes\{}\shell\open\command",
-        progid(&ext)
+        r"HKCU\Software\Classes\{mine}\shell\open\command"
     ));
     cmd.map(|c| normalize(&c) == normalize(&open_command()))
         .unwrap_or(false)
+}
+
+/// 只写「扩展名 → ProgID」映射与「打开方式」候选（不弹对话框、不碰 UserChoice）。
+///
+/// 由 [`crate::userchoice::claim`] 在写完 UserChoice 后调用，也可单独使用。
+pub fn register_ext_mapping(ext: &str, progid: &str) -> Result<(), String> {
+    let ext = normalize_ext(ext)?;
+    let ext_key = format!(r"HKCU\Software\Classes\.{ext}");
+    run_reg(&[
+        "add", &ext_key, "/ve", "/t", "REG_SZ", "/d", progid, "/f",
+    ])?;
+    run_reg(&[
+        "add",
+        &format!("{ext_key}\\OpenWithProgids"),
+        "/v",
+        progid,
+        "/t",
+        "REG_SZ",
+        "/d",
+        "",
+        "/f",
+    ])
+    .ok();
+    Ok(())
 }
 
 /// 注册为 `<ext>` 默认打开程序（写注册表），返回给用户看的中文结果
@@ -238,9 +286,7 @@ pub fn set_default_handler(ext: &str) -> Result<String, String> {
         "/f",
     ])
     .ok();
-    Ok(format!(
-        "已写入 .{ext} 关联注册项。接下来会弹出系统「打开方式」对话框——选择 Epub Reader 并确认即可设为默认。"
-    ))
+    Ok(format!("已登记 .{ext} 的「Epub Reader」打开方式。"))
 }
 
 /// 弹出系统「打开方式」对话框，由 Windows 正式登记默认程序（Win10/11 必要步骤）。
@@ -307,6 +353,8 @@ pub fn clear_default_handler(ext: &str) -> Result<String, String> {
     };
     let _ = run_reg(&["delete", &format!(r"HKCU\Software\Classes\{progid}"), "/f"]);
     let _ = run_reg(&["delete", &format!("{ext_key}\\OpenWithProgids"), &progid, "/f"]);
+    // 关键：删掉本程序写过的 UserChoice，否则 Windows 仍会按它打开本程序
+    let _ = crate::userchoice::drop_claim(&ext);
     Ok(if restored {
         format!("已移除 Epub Reader 的 .{ext} 关联，并还原了接管前的默认打开方式。")
     } else {

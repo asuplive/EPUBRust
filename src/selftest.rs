@@ -1699,6 +1699,112 @@ pub fn run(path: &Path) -> i32 {
         ),
     );
 
+    // 7.6 出版商占位百分比不把大图压小：Quintessence 类 EPUB 把插图包进
+    //     `<div class="image" style="width:38%">`（占比指印刷版面），旧逻辑照搬
+    //     到窄版心后 700px 的正文插图只剩两三成宽。新规则：
+    //     原图像素足够（≤1.25 倍放大）→ 铺满版心；小图标 → 出版商占比、最多 2 倍放大。
+    let pub_html = r##"<body>
+  <div class="illustype_image"><div class="image" style="width:38%"><img src="fig.jpg"/></div></div>
+  <div class="illustype_image"><div class="image" style="width:28%"><img src="icon.jpg"/></div></div>
+</body>"##;
+    let ch_pub = html::parse_chapter(pub_html, "OEBPS/Text", "出版商占比样章", &eng_big, &popts);
+    let lookup_pub = |src: &str| -> Option<(f32, f32)> {
+        if src.ends_with("fig.jpg") {
+            Some((735.0, 721.0))
+        } else if src.ends_with("icon.jpg") {
+            Some((124.0, 117.0))
+        } else {
+            None
+        }
+    };
+    let col_w_pub = 520.0f32;
+    let st_pub = style(1);
+    let colors_pub = theme::by_index(0).colors();
+    let doc_pub = pagination::build_doc(&ctx, &ch_pub, &st_pub, col_w_pub, 660.0, &colors_pub, &lookup_pub);
+    let img_sizes_pub: Vec<(f32, f32)> = doc_pub
+        .segs
+        .iter()
+        .filter_map(|s| match &s.kind {
+            pagination::SegKind::Image { size, .. } => Some((size.x, size.y)),
+            _ => None,
+        })
+        .collect();
+    let pct_parse = ch_pub
+        .blocks
+        .iter()
+        .filter_map(|b| b.image.as_ref())
+        .map(|im| im.width_pct)
+        .collect::<Vec<_>>();
+    let (fig_w, icon_w) = match img_sizes_pub.as_slice() {
+        [a, b] => (a.0, b.0),
+        _ => (0.0, 0.0),
+    };
+    // 大图（735px）铺满版心；小图标（124px）按出版商 28% 显示且不超过原始清晰度
+    let fig_fill = fig_w >= col_w_pub * 0.99;
+    let icon_pct = if col_w_pub > 0.0 { icon_w / col_w_pub } else { 0.0 };
+    r.check(
+        "出版商占位百分比：大图铺满版心、小图标保持占比",
+        fig_fill && (icon_pct - 0.28).abs() < 0.02 && icon_w <= 124.0 * 2.0 + 0.5,
+        format!(
+            "width_pct={:?} 版心 {col_w_pub:.0}pt：fig {:.0}pt（{:.0}%）icon {:.0}pt（{:.1}%）",
+            pct_parse,
+            fig_w,
+            fig_w / col_w_pub * 100.0,
+            icon_w,
+            icon_pct * 100.0
+        ),
+    );
+
+    // 7.7 `img { max-height:100% }` 不许把正文插图吸成图注行内的 1em 小头像。
+    //     百分比高度相对不确定的容器高度，CSS 规范按 none 处理；旧实现把
+    //     `100%` 折成 1.0em 固定高度 → html.rs 的头像判定（w_em<=4 && h_em.is_some）
+    //     命中 → Quintessence 类书籍全部插图缩成图注行首的小缩略图。
+    let pct_css = "img { max-width: 100%; max-height: 100%; }";
+    let mut cfg_pct = css::StyleConfig::default();
+    cfg_pct.mode = css::Mode::Book.index();
+    cfg_pct.embedded_css = true;
+    let eng_pct = css::Engine::build(
+        &cfg_pct,
+        &[std::sync::Arc::new(css::parse_sheet(pct_css))],
+        None,
+    );
+    let pct_html2 = r##"<body>
+  <div class="illustype_image_text"><div class="image_text" style="width:44%"><img src="fig2.jpg"/></div>
+  <div class="caption"><p class="p">Fig 2-1a Class I: Microanastomosed free bone flap.</p></div></div>
+</body>"##;
+    let ch_pct =
+        html::parse_chapter(pct_html2, "OEBPS/Text", "百分比高度样章", &eng_pct, &popts);
+    let lead_n_pct = ch_pct.blocks.iter().filter(|b| b.lead_img.is_some()).count();
+    let img_pct = ch_pct
+        .blocks
+        .iter()
+        .find_map(|b| b.image.as_ref())
+        .map(|im| (im.width_pct, im.w_em, im.h_em));
+    let lookup_pct = |src: &str| -> Option<(f32, f32)> {
+        if src.ends_with("fig2.jpg") {
+            Some((732.0, 850.0))
+        } else {
+            None
+        }
+    };
+    let doc_pct =
+        pagination::build_doc(&ctx, &ch_pct, &st_pub, col_w_pub, 660.0, &colors_pub, &lookup_pct);
+    let pct_seg_w = doc_pct
+        .segs
+        .iter()
+        .find_map(|s| match &s.kind {
+            pagination::SegKind::Image { size, .. } => Some(size.x),
+            _ => None,
+        })
+        .unwrap_or(0.0);
+    r.check(
+        "百分比高度：max-height:100% 的插图按块排版、不被吸成行内小图",
+        lead_n_pct == 0 && img_pct.is_some() && pct_seg_w >= col_w_pub * 0.85,
+        format!(
+            "lead_img={lead_n_pct} image={img_pct:?} 图宽 {pct_seg_w:.0}pt / 版心 {col_w_pub:.0}pt"
+        ),
+    );
+
     // ---------- 7.6 全书逐章水平裁切扫描（真实样书 + 书内 CSS，单栏与双栏各扫一遍） ----------
     // 前面 7.3c 用构造样章覆盖负 text-indent / 居中 / 右对齐 / 超长标题；这里直接用被测书本身，
     // 把书内 CSS（含中央标题的 text-align:center）真正喂进引擎，逐章逐页逐行核对字形水平边界，

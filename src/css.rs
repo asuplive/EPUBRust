@@ -1919,10 +1919,20 @@ fn declare(d: &mut Decls, prop: &str, val: &str) {
             }
         }
         "height" | "max-height" | "min-height" => {
+            // 百分比高度（`img { max-height: 100% }`）相对「容器的高度」解析，
+            // 而流式排版里容器高度不确定，CSS 规范里应视为 none。
+            // 旧实现按 Len::em 的 Pct 分支折成 `v/100` em，100% 变成 1.0em 固定高度，
+            // 结果正文插图被当成 1em 小图标：html.rs 的头像判定
+            // （w_em<=4 && h_em.is_some）命中，插图全部吸进图注行内的 lead_img 路径，
+            // 整本书的医学插图缩成贴在图注行首的小缩略图。
             if let Some(l) = parse_len(val) {
-                let em = l.em(BASE_PX);
-                if em.is_finite() && em > 0.0 {
-                    d.height_em = Some(em);
+                if matches!(l.unit, Unit::Pct) {
+                    // 百分比高度不可解析：忽略，保持高度自适应
+                } else {
+                    let em = l.em(BASE_PX);
+                    if em.is_finite() && em > 0.0 {
+                        d.height_em = Some(em);
+                    }
                 }
             }
         }

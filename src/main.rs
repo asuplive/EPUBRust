@@ -30,6 +30,7 @@ mod settings;
 mod shortcuts;
 mod theme;
 mod update;
+mod userchoice;
 mod util;
 mod xmlparse;
 
@@ -244,7 +245,12 @@ fn main() {
             };
             for e in &list {
                 let r = if f == 0 {
-                    assoc::set_default_handler(e)
+                    assoc::set_default_handler(e).and_then(|_| {
+                        // 关键一步：自己写 UserChoice（带签名），点一次即生效
+                        let ext = assoc::normalize_ext(e)?;
+                        userchoice::claim(&ext, &assoc::progid(&ext))
+                            .map(|()| format!("已将 Epub Reader 设为 .{ext} 的默认打开程序（已写入 UserChoice）"))
+                    })
                 } else {
                     assoc::clear_default_handler(e)
                 };
@@ -259,6 +265,31 @@ fn main() {
             println!("---\n{}", assoc::status_line());
             return;
         }
+    }
+
+    // --uchash <ext> <progid> <hexDateTime>：签名算法校准（与注册表里的 Hash 对比）
+    if let Some(i) = args.iter().position(|a| a == "--uchash") {
+        let ext = args.get(i + 1).cloned().unwrap_or_default();
+        let progid = args.get(i + 2).cloned().unwrap_or_default();
+        let hexdt = args.get(i + 3).cloned().unwrap_or_default();
+        if ext.is_empty() || progid.is_empty() || hexdt.is_empty() {
+            println!("用法: epubrust --uchash <.ext> <ProgId> <hexDateTime>");
+            return;
+        }
+        let sid = match userchoice::current_sid() {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("读取用户 SID 失败：{e}");
+                return;
+            }
+        };
+        let exp = userchoice::experience_string();
+        let base = userchoice::hash_base(&ext, &sid, &progid, &hexdt, &exp);
+        println!("sid={sid}");
+        println!("experience={exp}");
+        println!("base={base}");
+        println!("hash={}", userchoice::compute_hash(&base));
+        return;
     }
 
     if args.iter().any(|a| a == "--formats") {
@@ -281,8 +312,9 @@ fn main() {
              epubrust --open <file>      打开单个文件并打印解析结果\n  \
              epubrust --fixed <file>     整页图文书的版式识别诊断\n  \
              epubrust --assoc-status     查看 epub/azw3/mobi/txt 文件关联状态\n  \
-             epubrust --assoc-set [ext]  设为默认打开程序（ext=epub/azw3/mobi/txt，缺省全部）\n  \
+             epubrust --assoc-set [ext]  一键设为默认打开程序（ext=epub/azw3/mobi/txt，缺省全部）\n  \
              epubrust --assoc-clear [ext] 移除关联（ext 缺省全部，还原接管前的设置）\n  \
+             epubrust --uchash <.ext> <ProgId> <hexDateTime>  UserChoice 签名校准\n  \
              epubrust --help             显示本帮助\n\
              \n\
              支持格式: {}\n\

@@ -39,6 +39,15 @@ const CHAPTER_CACHE_CAP: usize = 4;
 /// 「这一章根本排不出来」。分片后首片只排这么几百块，首屏百毫秒级可见，
 /// 翻到片末再续排下一片并接在后面。
 pub const CHUNK_BLOCKS: usize = 400;
+/// 一片内最多解码多少张图（图像密集章节据此收缩分片）。
+///
+/// 图文书（每两三块就是一张 1592×2200 的图）如果按 400 块取片，首片要解码
+/// 一两百张大图，实机上十几秒到一分钟都出不来，界面一直停在「正在排版第 1 章」，
+/// 看起来就是「打不开这本书」。收缩到十几张图一批，首屏 1~3 秒可见，
+/// 后续片在翻页时静默续排。
+const CHUNK_MAX_IMAGES: usize = 12;
+/// 收缩分片时的最少块数，避免极端图文书退化成「一块一片」。
+const CHUNK_MIN_BLOCKS: usize = 24;
 /// 封面纹理的目标边长（像素）。
 const COVER_EDGE: u32 = 512;
 
@@ -60,6 +69,12 @@ pub struct FlatToc {
     pub level: usize,
     pub title: String,
     pub spine: Option<usize>,
+    /// 条目指向的锚点（`#filepos0000123456` 之类）。
+    ///
+    /// 单文件「一整本书」的 EPUB（Kindle/Calibre 转换的合集）spine 只有 1 项，
+    /// 几百条目录全落在同一章的锚点上；没有锚点就只能跳到章首，
+    /// 目录等于失效。
+    pub anchor: Option<String>,
 }
 
 /// 打开成功后的书籍元数据（UI 线程只需要这些，不再持有 `Epub`）。
@@ -399,11 +414,11 @@ impl Inner {
         let max_edge = ((col_w.max(120.0) * ppp.max(0.5) * 1.15).round() as u32)
             .clamp(240, IMG_MAX_EDGE);
         // 本次要排的块数：显式给了结束块就用它（补图重排需要覆盖已排过的全部块），
-        // 否则默认只排一片。
+        // 否则默认只排一片；图像密集章节按图片数量收缩，避免首片解码上百张大图。
         let span = if block_end > block_from {
             block_end - block_from
         } else {
-            CHUNK_BLOCKS
+            chunk_span(&data, block_from, CHUNK_BLOCKS)
         };
         let mut paths = if only.is_empty() {
             // 只解码本次要排的这一片涉及的图片：整章十万级块里有上万个 `<img>`，
@@ -804,9 +819,32 @@ fn chapter_images_range(ch: &Chapter, from: usize, to: usize) -> Vec<String> {
     out
 }
 
+/// 分片长度：从 `from` 起排多少块，按「块数上限」与「图片张数上限」双重约束。
+///
+/// 纯文字章节按 [`CHUNK_BLOCKS`] 取满；图文书（每两三块一张大图）则在
+/// 累计到 [`CHUNK_MAX_IMAGES`] 张图时立刻收尾，保证首片解码量可控。
+fn chunk_span(ch: &Chapter, from: usize, max_blocks: usize) -> usize {
+    let total = ch.blocks.len();
+    if from >= total {
+        return 0;
+    }
+    let end = (from + max_blocks).min(total);
+    let mut images = 0usize;
+    for (i, b) in ch.blocks.iter().enumerate().take(end).skip(from) {
+        let has_img = b.lead_img.is_some()
+            || (matches!(b.kind, BlockKind::Image | BlockKind::Cover) && b.image.is_some());
+        if has_img {
+            images += 1;
+            if images > CHUNK_MAX_IMAGES && i + 1 - from >= CHUNK_MIN_BLOCKS {
+                return i + 1 - from;
+            }
+        }
+    }
+    end - from
+}
+
 /// 目录拍平为一维列表，便于侧栏渲染
-pub fn flatten_toc(epub: &crate::epub::Epub) -> Vec<FlatToc> {
-    flatten_entries(epub.toc.as_slice())
+pub fn flatten_toc(epub: &crate::epub::Epub) -> Vec<FlatToc> {    flatten_entries(epub.toc.as_slice())
 }
 
 /// 统一书籍抽象（EPUB / 各种单文件格式）的目录拍平。
@@ -821,6 +859,14 @@ fn flatten_entries(entries: &[crate::epub::TocEntry]) -> Vec<FlatToc> {
             level,
             title: entry.title.clone(),
             spine: entry.spine_index,
+            anchor: {
+                let a = entry.anchor.trim();
+                if a.is_empty() {
+                    None
+                } else {
+                    Some(a.to_string())
+                }
+            },
         });
         for child in &entry.children {
             walk(child, level + 1, out);

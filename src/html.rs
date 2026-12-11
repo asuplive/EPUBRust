@@ -760,8 +760,17 @@ impl<'a> Ctx<'a> {
     fn element(&mut self, node: &xmlparse::Node, idx: usize, rev: usize, first: bool, last: bool) {
         let name = node.local();
         match name {
-            "script" | "style" | "head" | "title" | "meta" | "link" | "svg" | "object"
+            "script" | "style" | "head" | "title" | "meta" | "link" | "object"
             | "iframe" | "audio" | "video" | "nav" => {}
+            // EPUB3 固定版式（日本排版常见的 `fixed-layout-jp`）把整页做成
+            // `<svg viewBox="0 0 1515 2048"><image xlink:href="../image/p001.jpg"/></svg>`。
+            // 旧实现把 `svg` 整体跳过 → 整章 0 个块、每页全空白，看起来就是「打不开」。
+            // 这里把 svg 里的位图（`<image>`）按插图处理；纯矢量的 svg 仍然跳过。
+            "svg" => {
+                if let Some(img) = first_svg_bitmap(node) {
+                    self.image(img);
+                }
+            }
             // Kindle 私有分页点：`<mbp:pagebreak/>`（Mobi7 与 KF8 通用）。
             // `node.local()` 会剥掉 `mbp:` 前缀返回 `pagebreak`，两种写法都认。
             "pagebreak" | "mbp:pagebreak" => {
@@ -1138,6 +1147,22 @@ impl<'a> Ctx<'a> {
             deco: facts,
         });
         self.push_block(b);
+    }
+}
+
+/// svg 里的位图（`<image href|xlink:href="…"/>`）：EPUB3 固定版式的整页图。
+///
+/// 纯矢量 svg（没有 `<image>` 或多边形之类）返回 None，交给调用方整体跳过。
+fn first_svg_bitmap(svg: &xmlparse::Node) -> Option<&xmlparse::Node> {
+    let img = svg.find("image")?;
+    let src = img
+        .attr("xlink:href")
+        .or_else(|| img.attr_local("href"))
+        .or_else(|| img.attr("href"))?;
+    if src.trim().is_empty() {
+        None
+    } else {
+        Some(img)
     }
 }
 

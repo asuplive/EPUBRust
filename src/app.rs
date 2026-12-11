@@ -1177,13 +1177,22 @@ impl ReaderApp {
         self.inflight = None;
         self.loading = None;
         self.set_page(target, cols, pages);
-        // 内部链接跳到别的章节时，排版完成后按锚点再精确定位
+        // 内部链接 / 目录条目跳到别的章节时，排版完成后按锚点再精确定位
         if let Some(name) = self.pending_anchor.take()
             && let Some(cd) = self.doc.as_ref()
             && let Some(b) = cd.chapter_data.anchor_block(&name)
         {
-            let p = cd.doc.page_of_block(b);
-            self.set_page(p, cols, pages);
+            // 锚点落在本次分片之后（单文件合集书常见：整章几百块、目录条目散落全章）：
+            // 直接算页码会落回片末最后一页，看起来「点了目录没跳」。
+            // 这里转成定位请求，下一帧会按目标块重排该分片，排完再精确落位。
+            if b >= cd.doc.block_to && cd.doc.has_more() {
+                // 不在这里清 doc：下一帧 ensure_doc 依据 pending_block 与 block_to
+                // 判定「目标块未排到」，按目标块重排分片后再精确落位。
+                self.pending_block = Some(b);
+            } else {
+                let p = cd.doc.page_of_block(b);
+                self.set_page(p, cols, pages);
+            }
         }
         self.save_position();
         // 先把「最终显示的这一页」引用的图片钉住，再入库这批纹理：
@@ -1701,6 +1710,8 @@ impl ReaderApp {
             self.chunk_from = b - b % crate::bg::CHUNK_BLOCKS;
             self.doc = None;
             self.inflight = None;
+            // 必须显式给到目标块（block_end = b + 1）：分片长度现在会按图片数量
+            // 自适应收缩，只给起点的话这一片可能够不到目标块，定位请求会无限重排。
             self.submit_layout(
                 ctx,
                 chapter_idx,
@@ -1711,7 +1722,7 @@ impl ReaderApp {
                 &[],
                 false,
                 self.chunk_from,
-                0,
+                b + 1,
                 false,
             );
             return DocState::Loading;
@@ -3482,10 +3493,10 @@ impl ReaderApp {
             return;
         }
         let Some(book) = self.book.as_ref() else { return };
-        let entries: Vec<(usize, String, Option<usize>)> = book
+        let entries: Vec<(usize, String, Option<usize>, Option<String>)> = book
             .flat_toc
             .iter()
-            .map(|e| (e.level, e.title.clone(), e.spine))
+            .map(|e| (e.level, e.title.clone(), e.spine, e.anchor.clone()))
             .collect();
         let current = book.chapter;
         let cover = book.cover.clone();
@@ -3496,7 +3507,7 @@ impl ReaderApp {
             book.author.clone()
         };
         let mut open = true;
-        let mut jump: Option<usize> = None;
+        let mut jump: Option<(usize, Option<String>)> = None;
         let shown = egui::Window::new("目录")
             .open(&mut open)
             .default_width(292.0)
@@ -3530,9 +3541,11 @@ impl ReaderApp {
                             .max_height(520.0)
                             .show(ui, |ui| {
                                 ui.spacing_mut().item_spacing.y = 1.0;
-                                for (level, name, spine) in &entries {
+                                for (level, name, spine, anchor) in &entries {
                                     ui.horizontal(|ui| {
                                         ui.add_space(*level as f32 * 11.0);
+                                        // 同章内不同锚点的条目（单文件合集书）也要能区分当前读数：
+                                        // 当前位置的章节一致即高亮，具体到没到某个锚点不再细分
                                         let selected = *spine == Some(current);
                                         let label = egui::RichText::new(name)
                                             .size(13.5)
@@ -3543,7 +3556,7 @@ impl ReaderApp {
                                             });
                                         if ui.selectable_label(selected, label).clicked() {
                                             if let Some(s) = spine {
-                                                jump = Some(*s);
+                                                jump = Some((*s, anchor.clone()));
                                             }
                                         }
                                     });
@@ -3553,7 +3566,9 @@ impl ReaderApp {
             });
         // 记下窗口矩形（含标题栏），供下一帧的滚轮处理判断指针是否在目录内
         self.toc_rect = shown.as_ref().map(|r| r.response.rect);
-        if let Some(ch) = jump {
+        if let Some((ch, anchor)) = jump {
+            // 目录条目带锚点时按锚点精确定位（单文件合集 EPUB 全靠这一步）
+            self.pending_anchor = anchor.filter(|a| !a.is_empty());
             self.goto_chapter(ch, 0);
         }
         if !open {
@@ -3994,7 +4009,7 @@ impl ReaderApp {
                         // -------------------------------------------------- 文件关联
                         ui.label(head("文件关联（设为默认打开程序）"));
                         ui.label(muted(
-                            "点击格式按钮：先写当前用户注册表（HKCU，免管理员），再弹出系统「打开方式」对话框——选择 Epub Reader 并确认，Windows 才会真正记住默认（Win10/11 只有这一步能生效）。",
+                            "点击「设为默认」一次即可接管：程序会自行写入当前用户注册表并登记系统默认程序（UserChoice 含签名），不弹任何对话框、不需要管理员。双击文件即用 Epub Reader 打开。",
                         ));
                         for (i, ext) in crate::assoc::EXTS.iter().enumerate() {
                             ui.horizontal(|ui| {
@@ -4111,24 +4126,36 @@ impl ReaderApp {
             }
         }
         if let Some(ext) = assoc_set {
+            // 一次点击完成接管：写 ProgID/映射 → 自己写 UserChoice（含签名）→ 刷新资源管理器。
+            // 只有 UserChoice 写不进去（安全软件拦截等）时才回退到系统「打开方式」对话框。
             match crate::assoc::set_default_handler(&ext) {
-                Ok(msg) => {
-                    self.toast_ok(msg);
-                    // 弹系统「打开方式」对话框：Windows 正式登记 UserChoice（唯一可靠生效途径）
-                    let sample = self
-                        .book
-                        .as_ref()
-                        .map(|b| std::path::PathBuf::from(b.path.clone()))
-                        .filter(|p| {
-                            p.extension()
-                                .is_some_and(|e| e.eq_ignore_ascii_case(&ext))
-                                && p.exists()
-                        });
-                    match crate::assoc::open_system_dialog(&ext, sample.as_deref()) {
-                        Ok(()) => {
-                            self.toast_ok(format!("已将 Epub Reader 设为 .{ext} 的默认打开程序"));
+                Ok(_) => {
+                    let claimed = crate::assoc::normalize_ext(&ext).and_then(|e| {
+                        crate::userchoice::claim(&e, &crate::assoc::progid(&e))
+                            .map(|()| e)
+                    });
+                    match claimed {
+                        Ok(e) => self.toast_ok(format!(
+                            "已将 Epub Reader 设为 .{e} 的默认打开程序，双击文件即用本程序打开。"
+                        )),
+                        Err(e) => {
+                            self.toast_err(format!("系统默认程序登记失败：{e}"));
+                            // 回退：弹系统「打开方式」对话框，由用户手动确认一次
+                            let sample = self
+                                .book
+                                .as_ref()
+                                .map(|b| std::path::PathBuf::from(b.path.clone()))
+                                .filter(|p| {
+                                    p.extension()
+                                        .is_some_and(|x| x.eq_ignore_ascii_case(&ext))
+                                        && p.exists()
+                                });
+                            if let Err(err) =
+                                crate::assoc::open_system_dialog(&ext, sample.as_deref())
+                            {
+                                self.toast_err(format!("{err}"));
+                            }
                         }
-                        Err(e) => self.toast_err(format!("注册表已写入，但 {e}")),
                     }
                     self.assoc_status = crate::assoc::EXTS.map(crate::assoc::is_default_handler);
                 }

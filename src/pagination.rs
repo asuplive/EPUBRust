@@ -809,7 +809,24 @@ impl<'a> Layout<'a> {
                 } else {
                     self.col_height * 0.88
                 };
-                let scale_img = f32::min(avail_w / w, max_h / h);
+                // 出版商 EPUB 常把插图包进 `<div class="image" style="width:38%">`
+                // （占比指的是原书印刷版面），再叠一层 `img { max-width:100% }`。
+                // html.rs 把容器百分比折进 width_pct 后，窄版心电子屏上照搬这个
+                // 百分比，会让 700px 的正文插图只剩版心的两三成宽，小到没法看。
+                // 缩放规则（1px ≈ 1pt 作为「原始清晰度」基准）：
+                // · 原图像素足以铺满版心（不需要明显放大）→ 直接铺满版心，
+                //   出版商占比只适用于印刷版面，在电子屏上照搬会把大图压小；
+                // · 原图偏小 → 按出版商占比显示，但最多放大 2 倍，
+                //   避免小图标被拉满版心糊成一团（旧行为是无上限放大）。
+                const MAX_UPSCALE: f32 = 2.0;
+                const FILL_TOLERANCE: f32 = 1.25;
+                let scale_full = f32::min(self.col_width / w, max_h / h);
+                let scale_pub = f32::min(avail_w / w, max_h / h);
+                let scale_img = if !is_cover && scale_full <= FILL_TOLERANCE {
+                    scale_full
+                } else {
+                    scale_pub.min(MAX_UPSCALE)
+                };
                 let size = Vec2::new((w * scale_img).max(1.0), (h * scale_img).max(1.0));
                 self.advance(block.margin_top_em * line_h + line_h * 0.4);
                 if !self.fits(size.y) {
