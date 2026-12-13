@@ -30,6 +30,19 @@ pub fn progid(ext: &str) -> String {
     format!("EPUBRust.{ext}")
 }
 
+/// 各格式在 exe 内的图标索引，与 `assets/app.rc` 的 ICON 声明顺序一一对应。
+/// 应用图标固定为索引 0；epub/azw3/mobi/txt 依次是 1/2/3/4。
+/// 未知扩展名回退到应用图标（0）。
+pub fn icon_index(ext: &str) -> i32 {
+    match ext.trim_start_matches('.').to_ascii_lowercase().as_str() {
+        "epub" => 1,
+        "azw3" => 2,
+        "mobi" => 3,
+        "txt" => 4,
+        _ => 0,
+    }
+}
+
 /// 接管前扩展名原有默认值的备份值名，撤销关联时还原，避免弄丢用户原有设置
 const BACKUP_VALUE: &str = "OriginalAssoc";
 
@@ -236,7 +249,7 @@ pub fn set_default_handler(ext: &str) -> Result<String, String> {
         &open_command(),
         "/f",
     ])?;
-    // 3) 默认图标 = exe 自身图标
+    // 3) 默认图标 = 该格式的专用图标（exe 内嵌的第 N 个图标组，0 是应用图标）
     run_reg(&[
         "add",
         &format!(r"HKCU\Software\Classes\{progid}\DefaultIcon"),
@@ -244,7 +257,7 @@ pub fn set_default_handler(ext: &str) -> Result<String, String> {
         "/t",
         "REG_SZ",
         "/d",
-        &format!("{exe},0"),
+        &format!("{exe},{}", icon_index(&ext)),
         "/f",
     ])?;
     // 4) 关联扩展名 → 本 ProgID
@@ -335,6 +348,26 @@ pub fn open_system_dialog(_ext: &str, _sample: Option<&std::path::Path>) -> Resu
     Err("仅支持 Windows".to_string())
 }
 
+/// 校正已经由本程序接管的格式的图标（升级到新版图标后无需用户重新点「设为默认」）。
+///
+/// 只在确认该格式确实由本程序接管、且当前 DefaultIcon 与期望值不一致时才写注册表，
+/// 因此是幂等的，也不会碰用户的其他关联。
+pub fn sync_icons() {
+    let exe = exe_path();
+    for ext in EXTS {
+        if !is_default_handler(ext) {
+            continue;
+        }
+        let key = format!(r"HKCU\Software\Classes\{}\DefaultIcon", progid(ext));
+        let want = format!("{exe},{}", icon_index(ext));
+        if query_default_value(&key).as_deref() != Some(want.as_str()) {
+            let _ = run_reg(&[
+                "add", &key, "/ve", "/t", "REG_SZ", "/d", &want, "/f",
+            ]);
+        }
+    }
+}
+
 /// 撤销本程序的关联（有备份就还原原有默认值，否则交给系统重新询问）
 pub fn clear_default_handler(ext: &str) -> Result<String, String> {
     let ext = normalize_ext(ext)?;
@@ -410,6 +443,13 @@ mod tests {
         assert_eq!(progid("txt"), "EPUBRust.txt");
         assert_eq!(type_name("txt"), "文本文档");
         assert!(normalize_ext("pdf").is_err());
+        // 图标索引必须与 assets/app.rc 的 ICON 声明顺序一致：0=应用, 1=epub, 2=azw3, 3=mobi, 4=txt
+        assert_eq!(icon_index("epub"), 1);
+        assert_eq!(icon_index("azw3"), 2);
+        assert_eq!(icon_index("mobi"), 3);
+        assert_eq!(icon_index("txt"), 4);
+        assert_eq!(icon_index(".TXT"), 4);
+        assert_eq!(icon_index("pdf"), 0, "未知格式回退到应用图标");
         // 四种格式都能规整，且 ProgID 各不相同
         let ids: Vec<_> = EXTS.iter().map(|e| progid(e)).collect();
         let mut sorted = ids.clone();

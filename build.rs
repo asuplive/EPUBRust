@@ -29,6 +29,10 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/app.rc");
     println!("cargo:rerun-if-changed=assets/icon.ico");
     println!("cargo:rerun-if-changed=assets/icon.png");
+    // 四种格式的专用图标：改动后必须重编资源，否则 exe 里还是旧图标
+    for f in ["icon_epub.ico", "icon_azw3.ico", "icon_mobi.ico", "icon_txt.ico"] {
+        println!("cargo:rerun-if-changed=assets/{f}");
+    }
 
     if !cfg!(windows) {
         return;

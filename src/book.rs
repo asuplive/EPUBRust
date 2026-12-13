@@ -214,6 +214,8 @@ impl Book {
                 Book::open(&p)
             }
             other => {
+                // 明确「暂不支持的电子书容器」（AZW/KFX/LIT）仍给专门原因，
+                // 它们是有结构的封装格式，当纯文本读只会得到乱码。
                 if let Some((_, reason)) = PENDING_EXTS.iter().find(|(e, _)| *e == other) {
                     return Err(format!(
                         "暂不支持 {} 格式：{reason}。当前支持：{}。",
@@ -221,15 +223,19 @@ impl Book {
                         SUPPORTED_EXTS.join(" / ")
                     ));
                 }
-                // 没有扩展名或扩展名不认识：按文件头猜一次，猜不出再报错
+                // 没有扩展名或扩展名不认识：先按文件头猜一次（MOBI 等）。
                 if let Some(guess) = sniff(&real) {
                     return Book::open(&real.with_extension(guess));
                 }
-                Err(format!(
-                    "不支持的文件类型「{}」：当前支持 {} 以及 .lnk 快捷方式。",
-                    if other.is_empty() { "无扩展名" } else { other },
-                    SUPPORTED_EXTS.join(" / ")
-                ))
+                // 其余一律按纯文本读取（0.4.5 起不再卡死在四个白名单后缀上）。
+                // .log / .md / .text / .ini / 无后缀等「本质是文本」的文件都能打开；
+                // 真正的二进制会在 plain::open_txt 里由 looks_binary 明确拒绝，
+                // 不会退化为满屏乱码。这样既覆盖了「后缀非标准 txt」的文本，
+                // 又不会让 exe/zip 之类被误当成书。
+                formats::open(&real, "txt")
+                    .map(Book::Flat)
+                    .map_err(|e| format!("按纯文本打开「{}」失败：{e}",
+                        if other.is_empty() { "无扩展名文件" } else { other }))
             }
         }
     }

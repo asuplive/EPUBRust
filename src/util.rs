@@ -86,6 +86,13 @@ pub fn decode_text(bytes: &[u8]) -> String {
     } else {
         bytes
     };
+    // UTF-32 BOM 必须先判（LE 的前两字节与 UTF-16LE BOM 相同）。
+    if b.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) {
+        return decode_utf32(&b[4..], true);
+    }
+    if b.starts_with(&[0x00, 0x00, 0xFE, 0xFF]) {
+        return decode_utf32(&b[4..], false);
+    }
     if b.starts_with(&[0xFF, 0xFE]) {
         return decode_utf16(&b[2..], true);
     }
@@ -121,6 +128,24 @@ fn decode_utf16(bytes: &[u8], little_endian: bool) -> String {
         i += 2;
     }
     String::from_utf16_lossy(&units)
+}
+
+/// UTF-32 解码（带 BOM 的 .txt/.log 偶见，按 Unicode 标量逐个转换）。
+fn decode_utf32(bytes: &[u8], little_endian: bool) -> String {
+    let mut out = String::with_capacity(bytes.len() / 4);
+    let mut i = 0;
+    while i + 3 < bytes.len() {
+        let v = if little_endian {
+            u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]])
+        } else {
+            u32::from_be_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]])
+        };
+        if let Some(c) = char::from_u32(v) {
+            out.push(c);
+        }
+        i += 4;
+    }
+    out
 }
 
 /// 取文件名（含扩展名）。

@@ -638,8 +638,8 @@ pub fn pick_book_from_drop(paths: &[PathBuf]) -> Result<PathBuf, String> {
         .cloned()
         .unwrap_or_else(|| "未知文件".to_string());
     Err(format!(
-        "这个文件打不开：{head}。支持 {} 以及 .lnk 快捷方式。若本程序以管理员身份运行，\
-         Windows 会阻止资源管理器拖放，请改用 Ctrl+O 打开。",
+        "这个文件打不开：{head}。支持 {}、任意后缀的纯文本（含 .log）以及 .lnk 快捷方式。\
+         若本程序以管理员身份运行，Windows 会阻止资源管理器拖放，请改用 Ctrl+O 打开。",
         crate::book::SUPPORTED_EXTS
             .iter()
             .map(|e| format!(".{e}"))
@@ -648,7 +648,12 @@ pub fn pick_book_from_drop(paths: &[PathBuf]) -> Result<PathBuf, String> {
     ))
 }
 
-/// 是不是本程序能打开的文件（受支持扩展名，或没有扩展名但文件头认得出来）。
+/// 是不是本程序能打开的文件。
+///
+/// 0.4.5 起不再只认四个白名单后缀：受支持格式、文件头能认出的容器、
+/// 以及**任何未知后缀**（.log / .md / .text / 无后缀等）都接受，按纯文本读取；
+/// 真正二进制由 `plain::open_txt` 的编码探测明确拒绝。仅「明确暂不支持的
+/// 电子书容器」（AZW/KFX/LIT）直接判否，它们当文本读只会得到乱码。
 fn is_book_file(path: &Path) -> bool {
     let ext = path
         .extension()
@@ -660,7 +665,14 @@ fn is_book_file(path: &Path) -> bool {
     {
         return true;
     }
-    crate::book::looks_like_book(path)
+    if crate::book::unsupported_hint(&ext).is_some() {
+        return false;
+    }
+    if crate::book::looks_like_book(path) {
+        return true;
+    }
+    // 其余后缀（含无后缀）统一当纯文本候选，交给打开阶段做编码校验。
+    true
 }
 
 /// 在目录里递归找第一本可打开的电子书（深度上限 4，避免扫到系统目录）
@@ -1548,6 +1560,8 @@ impl ReaderApp {
                 self.show_settings = !self.show_settings;
                 self.update.lanzou = self.settings.lanzou_url.clone();
                 if self.show_settings {
+                    // 升级到新版后自动把已接管格式的图标校正为专用图标（幂等）
+                    crate::assoc::sync_icons();
                     self.assoc_status = crate::assoc::EXTS.map(crate::assoc::is_default_handler);
                 }
             }
@@ -1613,7 +1627,7 @@ impl ReaderApp {
                 &["epub", "txt", "mobi", "azw3", "lnk"],
             )
             .add_filter("EPUB 电子书", &["epub"])
-            .add_filter("纯文本", &["txt"])
+            .add_filter("纯文本（.txt / .log 等）", &["txt", "log", "md", "text"])
             .add_filter("Kindle（MOBI / AZW3）", &["mobi", "azw3"])
             .add_filter("书签快捷方式（.lnk）", &["lnk"])
             .add_filter("所有文件", &["*"])

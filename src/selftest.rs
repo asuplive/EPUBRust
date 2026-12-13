@@ -2638,17 +2638,30 @@ fn multi_format(r: &mut Report, ctx: &egui::Context) {
         },
     );
 
-    // ---------- 5.6 未支持格式不能崩溃 ----------
+    // ---------- 5.6 未知后缀按纯文本处理（0.4.5 起不再卡在四后缀白名单） ----------
+    // 非标准后缀的「真文本」应能打开；真二进制仍要明确拒绝，不能崩。
     let bogus = dir.join("sample_unsupported.xyz");
-    let _ = std::fs::write(&bogus, b"not an ebook");
-    let res = crate::book::Book::open(&bogus);
-    let nice = matches!(&res, Err(e) if !e.trim().is_empty());
+    let _ = std::fs::write(&bogus, "第三章 日志文本\n本章内容：纯文本可打开。");
+    let text_res = crate::book::Book::open(&bogus);
+    let text_ok = matches!(&text_res, Ok(_));
     r.check(
-        "未支持扩展名给出中文提示且不崩溃",
-        nice,
-        match res {
+        "未知后缀的纯文本按 TXT 打开",
+        text_ok,
+        match &text_res {
+            Ok(b) => format!("已按 {} 打开", b.format_name()),
+            Err(e) => format!("被拒绝：{e}"),
+        },
+    );
+    let bin = dir.join("sample_binary.xyz");
+    let _ = std::fs::write(&bin, b"\x00\x01\x02\x03\xff\xfe\x00\x01binary\x00\x02");
+    let bin_res = crate::book::Book::open(&bin);
+    let bin_ok = matches!(&bin_res, Err(e) if !e.trim().is_empty());
+    r.check(
+        "未知后缀的二进制明确拒绝且不崩溃",
+        bin_ok,
+        match bin_res {
             Err(e) => e,
-            Ok(_) => "居然打开了未知格式".to_string(),
+            Ok(_) => "二进制居然被当成文本打开".to_string(),
         },
     );
 }

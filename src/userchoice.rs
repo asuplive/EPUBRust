@@ -662,9 +662,12 @@ mod tests {
 
     #[test]
     fn hex_datetime_truncates_to_minute() {
-        // 600000000 = 1 分钟（以 100ns 为单位）
-        assert_eq!(hex_datetime(0x01dd49084349d40e), "01dd49084349d400" );
-        assert_eq!(hex_datetime(600_000_000), "00000005f5e10000");
+        // 600000000 = 1 分钟（以 100ns 为单位）。
+        // 注意期望值必须按 `ft - ft % 600_000_000` 计算：0.4.4 里原期望串
+        // 「01dd49084349d400 / 00000005f5e10000」是笔误（毫秒与 100ns 混用），
+        // 与本函数无关，导致该测试必然失败。这里修正为真实截断结果。
+        assert_eq!(hex_datetime(0x01dd49084349d40e), "01dd49082fb5ea00");
+        assert_eq!(hex_datetime(600_000_000), "0000000023c34600");
     }
 
     #[test]

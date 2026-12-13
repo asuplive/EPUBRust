@@ -1,8 +1,15 @@
 1 ICON "icon.ico"
 
+// 四种电子书格式的专用图标（索引 1..4，应用图标固定为索引 0）
+// 顺序与 assoc::EXTS 一致：epub / azw3 / mobi / txt
+2 ICON "icon_epub.ico"
+3 ICON "icon_azw3.ico"
+4 ICON "icon_mobi.ico"
+5 ICON "icon_txt.ico"
+
 1 VERSIONINFO
-FILEVERSION 0,4,0,0
-PRODUCTVERSION 0,4,0,0
+FILEVERSION 0,4,6,0
+PRODUCTVERSION 0,4,6,0
 FILEOS 0x4
 FILETYPE 0x1
 BEGIN
@@ -12,12 +19,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "asuplive"
             VALUE "FileDescription", "Epub Reader"
-            VALUE "FileVersion", "0.4.0.0"
+            VALUE "FileVersion", "0.4.6.0"
             VALUE "InternalName", "Epub Reader"
             VALUE "LegalCopyright", "MIT License"
             VALUE "OriginalFilename", "Epub Reader.exe"
             VALUE "ProductName", "Epub Reader"
-            VALUE "ProductVersion", "0.4.0.0"
+            VALUE "ProductVersion", "0.4.6.0"
         END
     END
     BLOCK "VarFileInfo"

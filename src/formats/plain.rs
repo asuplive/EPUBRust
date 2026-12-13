@@ -151,10 +151,13 @@ fn open_txt_lazy(path: &Path, total: u64) -> Result<FlatBook, String> {
                             chapters.push((t, s, cur_end));
                         }
                     }
-                    // 标题行本身不重复进正文，正文从下一行开始
-                    cur = Some((title_text, line_end, true, 0));
+                    // 0.4.5：标题行本身也是原文的一行，保留在正文区间里。
+                    // 旧实现从 line_end 起算，把标题行整行丢掉——翻页后读者看到
+                    // 的是「本章内容…」直接接上页末尾，中间的标题行消失。
+                    // 现在区间从 line_start 起算，标题随正文一起渲染。
+                    cur = Some((title_text, line_start, true, 0));
                     cur_end = line_end;
-                    cur_bytes = 0;
+                    cur_bytes = (line_end - line_start) as usize;
                     took_heading = true;
                 }
             }
@@ -377,17 +380,24 @@ pub fn from_text(
         // 章节标题后面没有正文的（页眉重复、孤立标题）不算一章：早期版本会给它
         // 塞一句「（本章无正文）」，MOBI/AZW3 里每页页眉都会重复一次章名，目录里
         // 就会冒出成片的空章。标题完全相同的相邻条目也只保留第一次出现。
+        //
+        // 0.4.5：标题行本身也是原文的一行，必须留在正文里。旧实现只把标题写进
+        // 目录、正文从下一行开始，于是「第三章 构成逆商的三大支柱」这类标题在
+        // 翻页时整行消失——用户读到的是「上页末尾 → 本章内容…」，中间的标题被
+        // 吃掉。这里把 [标题行 .. 下一标题前] 全部作为正文，保证原文每一行都
+        // 按原顺序渲染；目录仍用同一标题，二者不再二选一。
         let mut last_title = String::new();
         for (n, &start) in heads.iter().enumerate() {
             let end = heads.get(n + 1).copied().unwrap_or(lines.len());
             let title = lines[start].trim().to_string();
-            let body = lines[start + 1..end].join("\n");
-            if body.trim().is_empty() {
+            let after = lines[start + 1..end].join("\n");
+            if after.trim().is_empty() {
                 continue;
             }
             if title == last_title {
                 continue;
             }
+            let body = lines[start..end].join("\n");
             b.chapter(title.clone(), 0, text_to_html(&body));
             last_title = title;
         }
@@ -494,8 +504,24 @@ pub fn is_heading_line(line: &str) -> bool {
 }
 
 /// 简单二进制探测：出现 NUL 或大量不可打印字节就认为是二进制。
+///
+/// UTF-16 / UTF-32 是合法的文本编码，其高位字节天然是 NUL（如 UTF-16LE 的
+/// `'第'` = `0x2B 0x7B` 不含 NUL，但 ASCII 字符 `A` = `0x41 0x00` 含 NUL）。
+/// 旧实现见到第一个 NUL 就判二进制，把 Windows 记事本另存为 Unicode 的
+/// `.txt`（UTF-16LE BOM）、`.log` 等文本一律拒绝。这里先认 BOM：只要带
+/// UTF-16/UTF-32 BOM 就按文本放行，`decode_text` 已经能正确解码这些编码。
 fn looks_binary(bytes: &[u8]) -> bool {
     let head = &bytes[..bytes.len().min(8192)];
+    // UTF-8 / UTF-16LE / UTF-16BE / UTF-32LE / UTF-32BE 的 BOM 一律视为文本。
+    // 注意 UTF-32LE 的前两字节与 UTF-16LE 相同，必须先判 UTF-32。
+    let has_text_bom = head.starts_with(&[0xEF, 0xBB, 0xBF])
+        || head.starts_with(&[0xFF, 0xFE, 0x00, 0x00])
+        || head.starts_with(&[0x00, 0x00, 0xFE, 0xFF])
+        || head.starts_with(&[0xFF, 0xFE])
+        || head.starts_with(&[0xFE, 0xFF]);
+    if has_text_bom {
+        return false;
+    }
     if head.contains(&0u8) {
         return true;
     }
@@ -936,5 +962,41 @@ mod tests {
         assert_eq!(detect_base64_binary(raw), Some("PDF"));
         // 普通中文文本不应被误判
         assert_eq!(detect_base64_binary("第一章 这是一段正常中文正文".as_bytes()), None);
+    }
+
+    #[test]
+    fn heading_line_stays_in_body() {
+        // 0.4.5 回归：章节标题行必须留在正文，翻页时不能被吃掉
+        let text = "第一章 开始\n正文一\n第三章 构成逆商的三大支柱\n本章内容：支柱一是认知心理学\n第四章 结束\n正文四\n";
+        let b = from_text(Path::new("t.txt"), text, "TXT", "", None).unwrap();
+        let key = b.spine[1].clone();
+        let ch1 = String::from_utf8(b.files.get(&key).cloned().unwrap()).unwrap();
+        assert!(
+            ch1.contains("第三章 构成逆商的三大支柱"),
+            "标题行必须作为正文第一行保留，实际：{ch1}"
+        );
+        assert!(ch1.contains("本章内容：支柱一是认知心理学"));
+        // 目录仍然保留同一标题，正文与目录一致
+        assert!(b.titles.iter().any(|t| t == "第三章 构成逆商的三大支柱"));
+    }
+
+    #[test]
+    fn utf16_bom_is_text_not_binary() {
+        // 0.4.5 回归：UTF-16LE BOM 的文本（ai.txt 同类）不能判为二进制
+        let mut bytes = vec![0xFF, 0xFE];
+        for u in "第三章 测试\n正文".encode_utf16() {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        assert!(!looks_binary(&bytes), "UTF-16LE 文本应视为纯文本");
+        let text = util::decode_text(&bytes);
+        assert!(text.contains("第三章 测试"));
+        // UTF-16BE / UTF-32 同理
+        let mut be = vec![0xFE, 0xFF];
+        for u in "正文".encode_utf16() {
+            be.extend_from_slice(&u.to_be_bytes());
+        }
+        assert!(!looks_binary(&be));
+        // 真二进制仍要拒绝
+        assert!(looks_binary(b"\x00\x01\x02\x03\xff\xfe\xfd\xfc"));
     }
 }
